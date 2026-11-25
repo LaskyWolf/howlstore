@@ -113,7 +113,8 @@ Item {
             restarting = false
             show(); raise(); requestActivate()
         }
-        onClosing: if (!restarting) flow.restartAfterUpgrade()  // "Not now" and the window's close button
+        // "Not now" and the window's close button. Closing the main window also closes this one when hidden: nothing to do then
+        onClosing: if (!restarting && visible) flow.restartAfterUpgrade()
         ColumnLayout {
             id: servicesLayout
             x: 10

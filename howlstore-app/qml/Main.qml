@@ -59,7 +59,7 @@ ApplicationWindow {
     Connections {
         target: store
         function onInstalledLoadingChanged() {
-            if (!store.installedLoading && !updates.checked && !updates.loading) updates.check(store.installed)
+            if (!store.installedLoading && !updates.checked && !updates.loading) updates.load(store.installed)  // The tray's list when it is still true
         }
         function onInstalledChanged() { catalog.setInstalled(store.installed) }
     }
@@ -176,6 +176,7 @@ ApplicationWindow {
     }
     function handleRequest() {
         if (pendingRequest === "") return
+        if (pendingRequest === "howlstore:updates") { pendingRequest = ""; selectPage(2); return }  // howl-store --updates
         const answer = JSON.parse(catalog.openRequest(pendingRequest))
         if (answer.wait) { selectPage(0); return }  // Again when the catalogue is ready
         pendingRequest = ""

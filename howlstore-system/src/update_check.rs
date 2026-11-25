@@ -9,9 +9,9 @@ use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const SLOW: Duration = Duration::from_secs(120);
 
@@ -104,6 +104,54 @@ pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, Strin
     })
 }
 
+/// Where the tray keeps its last check, so the store can show it without checking again. AppImages are not in it.
+pub fn saved_path() -> PathBuf {
+    crate::paths::cache().join("updates-found.json")
+}
+
+/// Files whose time changes when packages are installed, updated or removed: pacman's database and Flatpak's marker.
+pub fn package_markers() -> Vec<PathBuf> {
+    vec!["/var/lib/pacman/local".into(), "/var/lib/flatpak/.changed".into(), crate::paths::data_home().join("flatpak/.changed")]
+}
+
+pub fn save_found(path: &Path, entries: &[UpdateEntry]) -> io::Result<()> {
+    let list: Vec<_> =
+        entries.iter().map(|e| serde_json::json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A store that opens meanwhile reads the old file or the new one, never half of one
+    let partial = path.with_extension("partial");
+    std::fs::write(&partial, serde_json::Value::from(list).to_string())?;
+    std::fs::rename(&partial, path)
+}
+
+/// The saved list and when it was written, while it is still true: no package changed since (`markers`) and it is
+/// younger than `max_age`.
+pub fn read_found(path: &Path, markers: &[PathBuf], max_age: Duration) -> Option<(Vec<UpdateEntry>, SystemTime)> {
+    let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    if written.elapsed().map_or(true, |age| age > max_age) {
+        return None;
+    }
+    if markers.iter().filter_map(|m| std::fs::metadata(m).and_then(|m| m.modified()).ok()).any(|changed| changed > written) {
+        return None;
+    }
+    let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let field = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let entries = list
+        .iter()
+        .map(|v| UpdateEntry {
+            id: field(v, "id"),
+            name: field(v, "name"),
+            from: field(v, "from"),
+            to: field(v, "to"),
+            source: field(v, "source"),
+            url: field(v, "url"),
+        })
+        .collect();
+    Some((entries, written))
+}
+
 fn sha1_of(path: &std::path::Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
@@ -170,6 +218,21 @@ fn check_one(sources: &dyn Sources, image: &InstalledImage) -> Found {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn saved_list_lasts_until_a_package_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, marker) = (dir.path().join("found.json"), dir.path().join(".changed"));
+        let hour = Duration::from_secs(3600);
+        std::fs::write(&marker, "").unwrap();
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(SystemTime::now() - hour).unwrap();
+        let entry = UpdateEntry { id: "linux".into(), name: "linux".into(), from: "1".into(), to: "2".into(), source: "Arch".into(), url: String::new() };
+        save_found(&path, std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(read_found(&path, &[marker.clone()], hour).map(|(e, _)| e), Some(vec![entry]));
+        assert!(read_found(&path, &[marker.clone()], Duration::ZERO).is_none(), "too old");
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(SystemTime::now() + hour).unwrap();
+        assert!(read_found(&path, &[marker], hour).is_none(), "a package changed after the check");
+    }
 
     #[derive(Default)]
     struct Fake {

@@ -30,8 +30,11 @@ _files() {
   # The steps that need root, and the polkit actions that give their password dialog HowlStore's messages
   install -Dm755 "$startdir/packaging/howlstore-root" "$pkgdir/usr/lib/howlstore/howlstore-root"
   install -Dm644 "$startdir/packaging/io.github.laskywolf.howlstore.policy" "$pkgdir/usr/share/polkit-1/actions/io.github.laskywolf.howlstore.policy"
+  # The tray icon that checks for updates, started at login; turn it off in System Settings > Autostart
+  install -Dm644 "$startdir/packaging/io.github.laskywolf.HowlStore.Tray.desktop" "$pkgdir/etc/xdg/autostart/io.github.laskywolf.HowlStore.Tray.desktop"
   install -Dm644 "$startdir/io.github.laskywolf.HowlStore.desktop" "$pkgdir/usr/share/applications/io.github.laskywolf.HowlStore.desktop"
   install -Dm644 "$startdir/icons/io.github.laskywolf.HowlStore.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.laskywolf.HowlStore.svg"
+  install -Dm644 "$startdir/icons/io.github.laskywolf.HowlStore-symbolic.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/io.github.laskywolf.HowlStore-symbolic.svg"
   install -d "$pkgdir/usr/share/howlstore"
   cp -r "$startdir/metadata" "$pkgdir/usr/share/howlstore/metadata"
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

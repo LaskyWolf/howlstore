@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=HowlStore updates
+Comment=Shows pending updates in the system tray
+Exec=howl-store --tray
+Icon=io.github.laskywolf.HowlStore
+NoDisplay=true

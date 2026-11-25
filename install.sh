@@ -64,6 +64,9 @@ for type in x-scheme-handler/appstream application/vnd.flatpak.ref application/v
   fi
 done
 
+# 5. The tray icon starts by itself at every login; this starts it now
+(setsid howl-store --tray >/dev/null 2>&1 &) && say "HowlStore is in the system tray: it shows when updates are available"
+
 say "Installed HowlStore. Open it from the application menu, or run: howl-store"
 cat <<EOF
 

@@ -38,6 +38,10 @@ pub mod qobject {
         #[qinvokable]
         fn check(self: Pin<&mut Updates>, installed: &QString);
 
+        /// As check, but shows the list the tray saved when no package changed since; only AppImages are checked again.
+        #[qinvokable]
+        fn load(self: Pin<&mut Updates>, installed: &QString);
+
         /// The rows of the Updates page (JSON), named and grouped with the help of the installed list.
         #[qinvokable]
         fn rows(self: &Updates, installed: &QString) -> QString;
@@ -131,7 +135,10 @@ use howlstore_core::system_specs::{self as specs, InstalledApp};
 use howlstore_core::updates::{parse_services_to_restart, UpdateEntry};
 use howlstore_system::activity::find_executable;
 use howlstore_system::catalogue::flatpak_remotes;
-use howlstore_system::update_check::{check_all, InstalledImage, Sources, System};
+use howlstore_system::update_check::{check_all, check_app_images, package_markers, read_found, saved_path, InstalledImage, Sources, System};
+
+/// How long the tray's list stays good when no package changes: it checks every 6 hours
+const SAVED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 60 * 60);
 use howlstore_system::{aur_remote, paths};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -233,7 +240,15 @@ fn start_detached(program: &str, args: &[&str]) -> bool {
 }
 
 impl qobject::Updates {
-    fn check(mut self: Pin<&mut Self>, installed: &QString) {
+    fn check(self: Pin<&mut Self>, installed: &QString) {
+        self.start_check(installed, false);
+    }
+
+    fn load(self: Pin<&mut Self>, installed: &QString) {
+        self.start_check(installed, true);
+    }
+
+    fn start_check(mut self: Pin<&mut Self>, installed: &QString, use_saved: bool) {
         if self.rust().loading {
             return;
         }
@@ -247,12 +262,27 @@ impl qobject::Updates {
                 .filter(|a| a.source == "AppImage" && !a.path.is_empty())
                 .map(|a| InstalledImage { id: a.id.clone(), name: a.name.clone(), path: PathBuf::from(&a.path) })
                 .collect();
+            // The tray's list holds every source but AppImages, without the installed Flatpak versions
+            let saved = if use_saved { read_found(&saved_path(), &package_markers(), SAVED_FOR) } else { None };
             let (found, news) = std::thread::scope(|scope| {
                 let news = scope.spawn(|| important_news(&System));
-                let found = check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION"));
+                let found = match &saved {
+                    Some((entries, _)) => {
+                        let mut found = check_app_images(&System, &images);
+                        let mut entries = entries.clone();
+                        for e in entries.iter_mut().filter(|e| e.source == "Flatpak" && e.from.is_empty()) {
+                            e.from = versions.get(&e.id).cloned().unwrap_or_default();
+                        }
+                        entries.append(&mut found.entries);
+                        found.entries = entries;
+                        found
+                    }
+                    None => check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION")),
+                };
                 (found, news.join().unwrap_or_default())
             });
-            let time = Local::now().format("%H:%M").to_string();
+            let at = saved.map_or_else(Local::now, |(_, written)| written.into());
+            let time = at.format("%H:%M").to_string();
             let _ = thread.queue(move |mut updates| {
                 let entries: Vec<Value> =
                     found.entries.iter().map(|e| json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
