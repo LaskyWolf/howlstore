@@ -235,6 +235,18 @@ ApplicationWindow {
         if (pages.currentIndex !== page) pushHistory({ page: page, section: page, scroll: 0 })
         if (enteringInstalled) store.loadInstalled()
     }
+    // Glides page `page` back to its top, at KDE's animation speed; with animations off it jumps
+    NumberAnimation { id: toTop; property: "contentY"; easing.type: Easing.OutCubic }
+    function scrollToTop(page) {
+        const flick = pageItems[page].flickable
+        const motion = catalog.animationFactor()
+        toTop.stop()
+        if (motion === 0) { flick.contentY = flick.originY; return }
+        toTop.target = flick
+        toTop.to = flick.originY
+        toTop.duration = 300 * motion
+        toTop.start()
+    }
     /// Shows app `key` of the catalogue; `platform` picks one of its sources.
     function openDetails(key, platform) {
         pushHistory({ page: 4, key: key, platform: platform ?? "", section: navigation.section, scroll: 0 })
@@ -305,7 +317,11 @@ ApplicationWindow {
                             glyph: modelData[1]
                             checked: navigation.section === index
                             // Every activation switches the page, also on the entry already selected
-                            onClicked: { checked = Qt.binding(() => navigation.section === index); root.selectPage(index) }
+                            onClicked: {
+                                checked = Qt.binding(() => navigation.section === index)
+                                if (pages.currentIndex === index) root.scrollToTop(index)  // A second click on the open page
+                                root.selectPage(index)
+                            }
                             badge: index === 2 ? updates.count : index === 3 ? root.unreadNews : 0
                             badgeColor: index === 2 && updates.systemCount > 0 ? "#da4453" : root.palette.highlight
                         }
