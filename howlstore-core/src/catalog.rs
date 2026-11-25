@@ -2,13 +2,11 @@
 //! and ratings that order it.
 
 use crate::packages::valid_package_name;
-use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -237,16 +235,6 @@ fn match_positions(text: &[char], needle: &[char]) -> Vec<usize> {
 pub fn normalize_component_id(id: &str) -> String {
     let id = id.to_lowercase();
     id.strip_suffix(".desktop").map(str::to_string).unwrap_or(id)
-}
-
-pub fn is_library_name(name: &str) -> bool {
-    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^(python2?|perl|ruby|nodejs|r|haskell|lib32|lua[0-9]*|go|rust|php|ocaml|texlive|ttf|otf|fonts?|mingw-w64|android|java|vim|emacs|kodi-addon)-",
-        )
-        .unwrap()
-    });
-    PREFIX.is_match(name)
 }
 
 /// expac lines "repo\tname\tversion\tdescription[\turl]"; the first repo in pacman.conf order wins, as in pacman.
@@ -544,7 +532,6 @@ mod tests {
         assert_eq!((krita.repo.as_str(), krita.version.as_str(), krita.url.as_str()), ("cachyos-extra-v3", "6.0-1.1", ""));
         assert_eq!(repo.iter().find(|p| p.name == "bash").unwrap().url, "https://www.gnu.org/software/bash/");
         assert_eq!(normalize_component_id("org.KDE.krita.desktop"), "org.kde.krita");
-        assert!(is_library_name("python-requests") && is_library_name("ttf-dejavu") && !is_library_name("pythonista") && !is_library_name("krita"));
     }
 
     #[test]

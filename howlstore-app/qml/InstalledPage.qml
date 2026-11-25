@@ -1,4 +1,5 @@
 import QtQuick
+import org.howlstore.app
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
@@ -21,7 +22,7 @@ Item {
     }
     readonly property var storeUpdate: JSON.parse(updates.entries).find(e => e.source === "HowlStore") ?? null
     readonly property var shown: {
-        const query = search.text.trim().toLowerCase(), source = filter.currentText
+        const query = search.text.trim().toLowerCase(), source = filter.currentValue
         const key = a => a.name.toLowerCase()
         return apps.filter(a => (source === "All sources" || a.source === source)
                                 && (a.name.toLowerCase().includes(query) || a.id.toLowerCase().includes(query)))
@@ -209,7 +210,12 @@ Item {
             }
             ComboBox {
                 id: filter
-                model: ["All sources", "Flatpak", "Arch", "AUR / local", "AppImage", "Other"]
+                // "Arch" is the key of the system's repository packages; it shows the system's name
+                textRole: "text"
+                valueRole: "value"
+                model: [["All sources", "All sources"], ["Flatpak", "Flatpak"], [SystemInfo.arch ? "Arch" : SystemInfo.name, "Arch"],
+                        ["AUR / local", "AUR / local"], ["AppImage", "AppImage"], ["Other", "Other"]]
+                    .filter(([, value]) => SystemInfo.arch || value !== "AUR / local").map(([text, value]) => ({ text, value }))
                 Accessible.name: "Installed software source"
                 Layout.minimumHeight: 38
                 Layout.preferredWidth: 102  // The width Breeze gives the QComboBox for these items

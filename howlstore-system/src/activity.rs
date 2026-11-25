@@ -99,10 +99,6 @@ impl Activity {
         !self.queue.is_idle()
     }
 
-    pub fn lane_busy(&self, lane: Lane) -> bool {
-        self.queue.running().any(|(l, _)| l == lane) || self.queue.waiting().iter().any(|w| w.lane == lane)
-    }
-
     /// Queues the job and starts it at once when its lane is free. Refused when the program is missing or an operation with
     /// the same title is already waiting or running.
     pub fn push(&mut self, lane: Lane, mut spec: JobSpec) -> Result<u64, String> {

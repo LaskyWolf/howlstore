@@ -1,4 +1,5 @@
 import QtQuick
+import org.howlstore.app
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Effects
@@ -202,7 +203,6 @@ Item {
         contentWidth: width
         contentHeight: column.implicitHeight + 16 + 24
         boundsBehavior: Flickable.StopAtBounds
-        acceptedButtons: Qt.NoButton  // Wheel and scroll bar only, as a QScrollArea
         clip: true
         onContentYChanged: explore.hidePreview()
         ScrollBar.vertical: ScrollBar { id: bar }
@@ -219,8 +219,8 @@ Item {
             Item { id: slot; Layout.fillWidth: true; Layout.preferredHeight: zoneColumn.implicitHeight }
 
             TextEdit {  // Setup problems the person can fix, with the exact command
-                visible: explore.catalog.metadataMissing
-                text: "Repository apps have no icons or descriptions yet. Install them with: sudo pacman -S --needed archlinux-appstream-data"
+                visible: explore.catalog.metadataMissing && SystemInfo.metadataCommand !== ""
+                text: "Repository apps have no icons or descriptions yet. Install them with: " + SystemInfo.metadataCommand
                 readOnly: true
                 selectByMouse: true
                 wrapMode: Text.Wrap
@@ -630,7 +630,7 @@ Item {
                         Label { text: "Source" }
                         ComboBox {
                             id: sourceBox
-                            model: ["All sources", "Repositories", "Flatpak", "AUR"]
+                            model: SystemInfo.arch ? ["All sources", "Repositories", "Flatpak", "AUR"] : ["All sources", "Repositories", "Flatpak"]
                             Accessible.name: "Software source"
                             onActivated: explore.applyFilters()
                         }

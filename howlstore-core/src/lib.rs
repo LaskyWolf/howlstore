@@ -5,6 +5,7 @@ pub mod appimage;
 pub mod appimage_import;
 pub mod aur;
 pub mod catalog;
+pub mod distro;
 pub mod install_specs;
 pub mod jobs;
 pub mod launchers;

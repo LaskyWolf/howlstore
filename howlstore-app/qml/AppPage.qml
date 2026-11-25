@@ -99,7 +99,6 @@ Item {
         contentWidth: width
         contentHeight: outer.implicitHeight + 16 + 32
         boundsBehavior: Flickable.StopAtBounds
-        acceptedButtons: Qt.NoButton  // Wheel and scroll bar only, as a QScrollArea
         clip: true
         ScrollBar.vertical: ScrollBar { id: bar }
 

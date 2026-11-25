@@ -8,6 +8,7 @@ import org.howlstore.app
 // time. App details are a page of their own; Back, Alt+Left and the mouse's back button return to where they were opened.
 ApplicationWindow {
     id: root
+    FocusColours { window: root }
     title: "HowlStore"
     width: 1180
     height: 850

@@ -4,6 +4,7 @@
 use crate::update_check::Sources;
 use howlstore_core::appimage_import::imported_app_images;
 use howlstore_core::catalog::App;
+use howlstore_core::distro::Family;
 use howlstore_core::launchers::{launcher_program, scan_launchers, Launcher};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,9 +42,89 @@ fn icon_or(launcher: &Launcher, fallback: &str) -> String {
     }
 }
 
+fn valid_name(id: &str) -> bool {
+    howlstore_core::packages::valid_package_name(id)
+}
+
 static OWNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+) is owned by (\S+) (\S+)$").unwrap());
 
-pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: &Path, home: &Path) -> Installed {
+/// Which package owns each launcher file, as (package, version).
+type Owners = HashMap<String, (String, String)>;
+
+/// pacman: repository packages, foreign (AUR or local) packages, and the owner of each launcher in one call.
+fn pacman_packages(sources: &dyn Sources, files: &[&str], problems: &mut Vec<String>) -> (HashSet<String>, HashSet<String>, Owners) {
+    let native = sources.run("pacman", &["-Qqn"]);
+    let native = if native.ok() { native.stdout.lines().map(str::to_string).collect() } else { HashSet::new() };
+    let foreign_out = sources.run("pacman", &["-Qqm"]);
+    if !foreign_out.ok() && !foreign_out.stderr.trim().is_empty() {
+        problems.push(format!("Cannot list foreign Arch packages: {}", foreign_out.stderr.trim()));
+    }
+    let foreign = foreign_out.stdout.lines().map(|l| l.trim().to_string()).collect();
+    // Files no package owns make pacman print an error, which is fine
+    let mut owners = Owners::new();
+    if !files.is_empty() {
+        let args: Vec<&str> = std::iter::once("-Qo").chain(files.iter().copied()).collect();
+        for line in sources.run("pacman", &args).stdout.lines() {
+            if let Some(c) = OWNED.captures(line.trim()) {
+                owners.insert(c[1].into(), (c[2].into(), c[3].into()));
+            }
+        }
+    }
+    (native, foreign, owners)
+}
+
+/// rpm: installed packages and the owner of each launcher. rpm prints one line per file in order; a file two packages
+/// own prints two, and then each file is asked on its own.
+fn rpm_packages(sources: &dyn Sources, files: &[&str]) -> (HashSet<String>, Owners) {
+    let native = sources.run("rpm", &["-qa", "--qf", "%{NAME}\n"]).stdout.lines().map(str::to_string).collect();
+    let query = |files: &[&str]| sources.run("rpm", &[&["-qf", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n", "--"], files].concat()).stdout;
+    let owner = |line: &str| line.split_once('\t').map(|(n, v)| (n.to_string(), v.to_string()));
+    let mut owners = Owners::new();
+    if files.is_empty() {
+        return (native, owners);
+    }
+    let all = query(files);
+    let lines: Vec<&str> = all.lines().collect();
+    if lines.len() == files.len() {
+        for (file, line) in files.iter().zip(lines) {
+            if let Some(found) = owner(line) {
+                owners.insert(file.to_string(), found);
+            }
+        }
+    } else {
+        for file in files {
+            if let Some(found) = query(&[file]).lines().next().and_then(owner) {
+                owners.insert(file.to_string(), found);
+            }
+        }
+    }
+    (native, owners)
+}
+
+/// dpkg: installed packages and the owner of each launcher ("pkg:amd64, other: /path"; unowned files go to stderr).
+fn deb_packages(sources: &dyn Sources, files: &[&str]) -> (HashSet<String>, Owners) {
+    let native = sources.run("dpkg-query", &["-W", "-f", "${Package}\n"]).stdout.lines().map(str::to_string).collect();
+    let mut owners = Owners::new();
+    if files.is_empty() {
+        return (native, owners);
+    }
+    let mut owner_of = HashMap::new();
+    for line in sources.run("dpkg", &[&["-S", "--"], files].concat()).stdout.lines() {
+        if let Some((packages, path)) = line.split_once(": ") {
+            let first = packages.split(", ").next().unwrap_or_default();
+            owner_of.insert(path.trim().to_string(), first.split(':').next().unwrap_or_default().to_string());
+        }
+    }
+    let names: Vec<&str> = owner_of.values().map(String::as_str).collect::<HashSet<_>>().into_iter().collect();
+    let versions = crate::update_check::installed_versions(sources, Family::Deb, &names);
+    for (path, package) in owner_of {
+        let version = versions.get(&package).cloned().unwrap_or_default();
+        owners.insert(path, (package, version));
+    }
+    (native, owners)
+}
+
+pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: &Path, home: &Path, family: Family) -> Installed {
     let mut result = Installed::default();
     let mut apps = imported_app_images(data_root);
     let flatpaks = sources.run("flatpak", &["list", "--app", "--columns=application,name,version,origin,installation,branch"]);
@@ -68,27 +149,21 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
     } else {
         result.problems.push(format!("Cannot list installed Flatpaks: {}", flatpaks.stderr.trim()));
     }
-    let native = sources.run("pacman", &["-Qqn"]);
-    if native.ok() {
-        result.native = native.stdout.lines().map(str::to_string).collect();
-    }
-    let foreign_out = sources.run("pacman", &["-Qqm"]);
-    if !foreign_out.ok() && !foreign_out.stderr.trim().is_empty() {
-        result.problems.push(format!("Cannot list foreign Arch packages: {}", foreign_out.stderr.trim()));
-    }
-    let foreign: HashSet<&str> = foreign_out.stdout.lines().map(str::trim).collect();
-    // Which package owns each system launcher; files no package owns make pacman print an error, which is fine.
     let home_text = home.to_string_lossy();
     let system: Vec<&str> = launchers.iter().filter(|l| !l.flatpak && !l.path.starts_with(&*home_text)).map(|l| l.path.as_str()).collect();
-    let mut owners: HashMap<String, (String, String)> = HashMap::new();
-    if !system.is_empty() {
-        let args: Vec<&str> = std::iter::once("-Qo").chain(system.iter().copied()).collect();
-        for line in sources.run("pacman", &args).stdout.lines() {
-            if let Some(c) = OWNED.captures(line.trim()) {
-                owners.insert(c[1].into(), (c[2].into(), c[3].into()));
-            }
+    let (native, foreign, owners) = match family {
+        Family::Arch => pacman_packages(sources, &system, &mut result.problems),
+        Family::Rpm => {
+            let (native, owners) = rpm_packages(sources, &system);
+            (native, HashSet::new(), owners)
         }
-    }
+        Family::Deb => {
+            let (native, owners) = deb_packages(sources, &system);
+            (native, HashSet::new(), owners)
+        }
+        Family::Other => Default::default(),
+    };
+    result.native = native;
     // Like the menu: one row per application. A package with several launchers gets one row under its own name.
     let mut by_package: BTreeMap<&str, Vec<&Launcher>> = BTreeMap::new();
     for launcher in launchers {
@@ -127,7 +202,7 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
             id: package.into(),
             version: owners[&first.path].1.clone(),
             scope: "system".into(),
-            source: if foreign.contains(package) { "AUR / local" } else { "Arch" }.into(),
+            source: if foreign.contains(package) { "AUR / local" } else { "Arch" }.into(), // "Arch": the system's repositories
             name: if single { first.name.clone() } else { package.into() },
             summary: if single { first.comment.clone() } else { String::new() },
             icon: icon_or(first, "package-x-generic"),
@@ -144,13 +219,24 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
 pub fn load(sources: &dyn Sources, language: &str) -> Installed {
     let dirs = launcher_dirs();
     let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    load_installed(sources, &scan_launchers(&refs, language), &crate::paths::data_home(), &crate::paths::home())
+    load_installed(sources, &scan_launchers(&refs, language), &crate::paths::data_home(), &crate::paths::home(), crate::system::current().family)
 }
 
 /// A summary and a website for an app installed outside the catalogue: the package
 /// database for Arch and AUR packages, else DuckDuckGo's abstract when it is about this name. `None` when nothing is found.
-pub fn about_installed(sources: &dyn Sources, id: &str, name: &str, source: &str) -> Option<(String, String)> {
-    if source == "Arch" || source == "AUR / local" {
+pub fn about_installed(sources: &dyn Sources, id: &str, name: &str, source: &str, family: Family) -> Option<(String, String)> {
+    if (source == "Arch" || source == "AUR / local") && family != Family::Arch && valid_name(id) {
+        let out = match family {
+            Family::Rpm => sources.run("rpm", &["-q", "--qf", "%{SUMMARY}\n%{URL}\n", "--", id]),
+            Family::Deb => sources.run("dpkg-query", &["-W", "-f", "${Description}\n${Homepage}\n", "--", id]),
+            _ => crate::command::Output { code: -1, stdout: String::new(), stderr: String::new() },
+        };
+        let mut lines = out.stdout.lines();
+        let (description, url) = (lines.next().unwrap_or_default().trim(), lines.last().unwrap_or_default().trim());
+        if out.code == 0 && !description.is_empty() {
+            return Some((description.to_string(), if url.starts_with("http") { url.to_string() } else { String::new() }));
+        }
+    } else if source == "Arch" || source == "AUR / local" {
         let out = sources.run("pacman", &["-Qi", id]);
         let field =
             |key: &str| out.stdout.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_once(':')).map_or(String::new(), |(_, v)| v.trim().to_string());
@@ -201,6 +287,39 @@ mod tests {
         }
     }
 
+    /// rpm and dpkg answers for two launchers: one owned by a package, one by nobody
+    struct Other;
+
+    impl Sources for Other {
+        fn run(&self, program: &str, args: &[&str]) -> Output {
+            let stdout = match (program, args.first().copied()) {
+                ("rpm", Some("-qa")) => "gimp\nbash\n",
+                ("rpm", Some("-qf")) => "gimp\t3.0.4-1.fc41\nfile /usr/share/applications/mine.desktop is not owned by any package\n",
+                ("dpkg-query", Some("-W")) if args.contains(&"${Package}\n") => "gimp\nbash\n",
+                ("dpkg-query", Some("-W")) => "gimp\t3.0.4-1\n",
+                ("dpkg", Some("-S")) => "gimp:amd64: /usr/share/applications/gimp.desktop\n",
+                _ => "",
+            };
+            Output { code: 0, stdout: stdout.into(), stderr: String::new() }
+        }
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>, String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn fedora_and_debian_owners() {
+        let files = ["/usr/share/applications/gimp.desktop", "/usr/share/applications/mine.desktop"];
+        let (native, owners) = rpm_packages(&Other, &files);
+        assert!(native.contains("gimp"));
+        assert_eq!(owners.get(files[0]), Some(&("gimp".to_string(), "3.0.4-1.fc41".to_string())));
+        assert!(!owners.contains_key(files[1]), "not owned by any package");
+        let (native, owners) = deb_packages(&Other, &files);
+        assert!(native.contains("bash"));
+        assert_eq!(owners.get(files[0]), Some(&("gimp".to_string(), "3.0.4-1".to_string())));
+        assert_eq!(owners.len(), 1);
+    }
+
     struct About(&'static str, &'static str);
 
     impl Sources for About {
@@ -217,13 +336,16 @@ mod tests {
     #[test]
     fn about_installed_asks_pacman_then_the_web() {
         let pacman = "Name            : foo\nDescription     : A foo tool\nURL             : https://foo.org\n";
-        assert_eq!(about_installed(&About(pacman, ""), "foo", "Foo Bar", "Arch"), Some(("A foo tool".into(), "https://foo.org".into())));
+        assert_eq!(about_installed(&About(pacman, ""), "foo", "Foo Bar", "Arch", Family::Arch), Some(("A foo tool".into(), "https://foo.org".into())));
         let web = r#"{"Heading":"Foo Bar","AbstractText":"Foo Bar is a game.","AbstractURL":"https://en.wikipedia.org/wiki/Foo"}"#;
-        assert_eq!(about_installed(&About("", web), "foo", "Foo Bar", "Arch"), Some(("Foo Bar is a game.".into(), "https://en.wikipedia.org/wiki/Foo".into())));
+        assert_eq!(
+            about_installed(&About("", web), "foo", "Foo Bar", "Arch", Family::Arch),
+            Some(("Foo Bar is a game.".into(), "https://en.wikipedia.org/wiki/Foo".into()))
+        );
         let other = r#"{"Heading":"Baz","AbstractText":"Baz is a city."}"#;
-        assert_eq!(about_installed(&About("", other), "foo", "Foo Bar", "Other"), None);
+        assert_eq!(about_installed(&About("", other), "foo", "Foo Bar", "Other", Family::Arch), None);
         let long = format!(r#"{{"Heading":"Foo Bar","AbstractText":"{}"}}"#, "word ".repeat(80));
-        let (summary, _) = about_installed(&About("", Box::leak(long.into_boxed_str())), "foo", "Foo Bar", "Other").unwrap();
+        let (summary, _) = about_installed(&About("", Box::leak(long.into_boxed_str())), "foo", "Foo Bar", "Other", Family::Arch).unwrap();
         assert!(summary.ends_with("word…") && summary.chars().count() <= 261, "{summary}");
     }
 
@@ -242,7 +364,7 @@ mod tests {
             launcher("tool", "/home/me/.local/share/applications/tool.desktop", "/home/me/Tool.AppImage --x", false),
             launcher("howl-store-x", "/home/me/.local/share/applications/howl-store-x.desktop", "x", false),
         ];
-        let installed = load_installed(&Fake, &launchers, data.path(), Path::new("/home/me"));
+        let installed = load_installed(&Fake, &launchers, data.path(), Path::new("/home/me"), Family::Arch);
         let rows: Vec<(&str, &str)> = installed.apps.iter().map(|a| (a.id.as_str(), a.source.as_str())).collect();
         assert_eq!(rows, [("kdegames", "Arch"), ("org.kde.krita", "Flatpak"), ("tool", "AppImage"), ("yay", "AUR / local")]);
         let krita = &installed.apps[1];

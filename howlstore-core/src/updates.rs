@@ -1,5 +1,6 @@
 //! Pending updates, the store's own new releases, and the bash script of an update run.
 
+use crate::distro::Family;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -21,6 +22,34 @@ pub fn parse_arch_updates(text: &str, source: &str) -> Vec<UpdateEntry> {
     text.lines()
         .filter_map(|row| LINE.captures(row.trim()))
         .map(|c| UpdateEntry { id: c[1].into(), name: c[1].into(), from: c[2].into(), to: c[3].into(), source: source.into(), url: String::new() })
+        .collect()
+}
+
+/// A package line of `pkcon --plain`: "Bug fix      xz-libs-1:5.8.1-4.fc41.x86_64 (updates)".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkPackage {
+    /// "Installed", "Available", "Security", "Bug fix", …
+    pub kind: String,
+    pub name: String,
+    pub version: String,
+    /// The repository, sometimes with a prefix: "auto:debian-stable-main", "updates", "installed"
+    pub data: String,
+}
+
+/// The package lines after "Results:"; the indented lines that repeat a package during a transaction are skipped.
+/// pkcon prints name-version.arch: the version starts at the first "-" followed by a digit, the arch after the last ".".
+pub fn parse_pkcon(text: &str) -> Vec<PkPackage> {
+    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\S.*?)\s+(\S+)\s+\(([^)]*)\)$").unwrap());
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-[0-9]").unwrap());
+    let results = text.split_once("Results:").map_or("", |(_, rest)| rest);
+    results
+        .lines()
+        .filter_map(|line| LINE.captures(line.trim_end()))
+        .filter_map(|c| {
+            let full = c[2].rsplit_once('.').map_or(&c[2], |(rest, _arch)| rest);
+            let at = VERSION.find(full)?.start();
+            Some(PkPackage { kind: c[1].into(), name: full[..at].into(), version: full[at + 1..].into(), data: c[3].into() })
+        })
         .collect()
 }
 
@@ -61,9 +90,18 @@ fn version_newer(candidate: &str, current: &str) -> bool {
 }
 
 pub const RELEASE_ARCHIVE_PREFIX: &str = "https://github.com/LaskyWolf/howlstore/archive/refs/tags/";
-/// The package .github/workflows/release.yml builds and attaches to each release, with RELEASE_PACKAGE.sha256 beside it
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/LaskyWolf/howlstore/releases/download/";
-const RELEASE_PACKAGE: &str = "howlstore-x86_64.pkg.tar.zst";
+
+/// The package .github/workflows/release.yml builds for each system and attaches to each release, with
+/// "<name>.sha256" beside it. `None`: the store cannot update itself there.
+pub fn release_package(family: Family) -> Option<&'static str> {
+    match family {
+        Family::Arch => Some("howlstore-x86_64.pkg.tar.zst"),
+        Family::Rpm => Some("howlstore-x86_64.rpm"),
+        Family::Deb => Some("howlstore-amd64.deb"),
+        Family::Other => None,
+    }
+}
 
 /// GitHub's latest-release answer against the running version: the update entry (url = source archive), or `None`
 /// when it is not newer.
@@ -98,10 +136,12 @@ pub fn parse_services_to_restart(log: &str) -> Vec<String> {
 
 /// What one update run includes. `self_url`: the source archive of a newer HowlStore release, installed as the very last
 /// step, so a failure there loses nothing else. The package built for that release is used when its checksum matches;
-/// otherwise the archive is built here. Only the project's own release archives are accepted.
+/// otherwise, on Arch only, the archive is built here. Only the project's own release archives are accepted.
 #[derive(Debug, Clone, Default)]
 pub struct UpdatePlan {
     pub system: bool,
+    /// Arch updates with pacman; the others through PackageKit, which asks for the password itself
+    pub family: Family,
     pub aur: bool,
     pub devel: bool,
     pub flatpak: bool,
@@ -121,7 +161,11 @@ pub fn update_script(plan: &UpdatePlan) -> (String, Vec<String>) {
         names.push(name.to_string());
         script.push_str(&format!("echo '==> {name}'\n"));
     };
-    if plan.system {
+    if plan.system && plan.family != Family::Arch {
+        // PackageKit asks for the password itself; exit code 5 means there was nothing to do
+        section("System packages", &mut script);
+        script.push_str("pkcon refresh --plain; pkcon update -y --plain; code=$?; [ $code -eq 0 ] || [ $code -eq 5 ] || { echo '==> The system upgrade failed, so nothing else was updated.'; exit 1; }\n");
+    } else if plan.system {
         // One root session for the upgrade and what follows it, so the password is asked once. The helper prints the
         // "Cache and services" step itself; if it does not get through the upgrade the whole run stops.
         section("System packages", &mut script);
@@ -151,25 +195,39 @@ pub fn update_script(plan: &UpdatePlan) -> (String, Vec<String>) {
              done\n",
         );
     }
-    if plan.system {
+    if plan.system && plan.family == Family::Arch {
         section("Orphan packages", &mut script); // Only reported: removing them is the user's call
         script.push_str("orphans=$(pacman -Qdtq 2>/dev/null); if [ -n \"$orphans\" ]; then echo 'Orphan packages (nothing needs them any more):'; echo \"$orphans\"; echo 'Remove them with: sudo pacman -Rns $(pacman -Qdtq)'; else echo 'No orphan packages.'; fi\n");
     }
     // The address goes into the script, so only the project's own release archives are accepted
-    if let Some(url) = plan.self_url.as_deref().filter(|url| ARCHIVE.is_match(url)) {
+    let url = plan.self_url.as_deref().filter(|url| ARCHIVE.is_match(url));
+    if let (Some(url), Some(package)) = (url, release_package(plan.family)) {
         section("HowlStore", &mut script);
         let tag = url.rsplit('/').next().unwrap_or_default().trim_end_matches(".tar.gz");
         script.push_str(&format!(
-            "dir=$(mktemp -d); pkg=\"$dir/{RELEASE_PACKAGE}\"; built='{RELEASE_DOWNLOAD_PREFIX}{tag}/{RELEASE_PACKAGE}'\n\
-             if curl -fsSL -o \"$pkg\" \"$built\" && curl -fsSL -o \"$pkg.sha256\" \"$built.sha256\" && (cd \"$dir\" && sha256sum -c --status {RELEASE_PACKAGE}.sha256); then\n\
-             \x20 echo 'Downloaded the package built for this release.'; files=(\"$pkg\")\n\
-             else\n\
-             \x20 echo 'No package built for this release; building it here.'; rm -f \"$pkg\"\n\
-             \x20 curl -fsSL '{url}' | tar -xz -C \"$dir\" --strip-components=1 && (cd \"$dir\" && makepkg -sf --noconfirm) && files=(\"$dir\"/howlstore-[0-9]*.pkg.tar.*) || files=()\n\
-             fi\n\
-             if [ ${{#files[@]}} -gt 0 ] && pkexec \"$HOWLSTORE_ROOT\" install-self \"${{files[0]}}\"; then echo 'HowlStore updated.'; else echo '==> The HowlStore update failed.'; fail=1; fi\n\
-             rm -rf \"$dir\"\n"
+            "dir=$(mktemp -d); pkg=\"$dir/{package}\"; built='{RELEASE_DOWNLOAD_PREFIX}{tag}/{package}'\n\
+             if curl -fsSL -o \"$pkg\" \"$built\" && curl -fsSL -o \"$pkg.sha256\" \"$built.sha256\" && (cd \"$dir\" && sha256sum -c --status {package}.sha256); then\n\
+             \x20 echo 'Downloaded the package built for this release.'; files=(\"$pkg\")\n"
         ));
+        if plan.family == Family::Arch {
+            script.push_str(&format!(
+                "else\n\
+                 \x20 echo 'No package built for this release; building it here.'; rm -f \"$pkg\"\n\
+                 \x20 curl -fsSL '{url}' | tar -xz -C \"$dir\" --strip-components=1 && (cd \"$dir\" && makepkg -sf --noconfirm) && files=(\"$dir\"/howlstore-[0-9]*.pkg.tar.*) || files=()\n\
+                 fi\n\
+                 if [ ${{#files[@]}} -gt 0 ] && pkexec \"$HOWLSTORE_ROOT\" install-self \"${{files[0]}}\"; then echo 'HowlStore updated.'; else echo '==> The HowlStore update failed.'; fail=1; fi\n"
+            ));
+        } else {
+            // PackageKit installs the local file over the older version and asks for the password itself
+            script.push_str(
+                "else\n\
+                 \x20 echo 'No package was built for this release: download it from https://github.com/LaskyWolf/howlstore/releases'; files=()\n\
+                 fi\n\
+                 if [ ${#files[@]} -gt 0 ]; then pkcon install-local -y --plain \"${files[0]}\"; code=$?; else code=1; fi\n\
+                 if [ $code -eq 0 ] || [ $code -eq 5 ]; then echo 'HowlStore updated.'; else echo '==> The HowlStore update failed.'; fail=1; fi\n",
+            );
+        }
+        script.push_str("rm -rf \"$dir\"\n");
     }
     script.push_str("exit $fail\n");
     (script, names)
@@ -182,6 +240,34 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn pkcon_package_lines() {
+        let fedora = "Transaction:\tGetting updates\nStatus: \tFinished\nResults:\nBug fix      xz-1:5.8.1-4.fc41.x86_64 (updates)\nSecurity     xz-libs-1:5.8.1-4.fc41.x86_64 (updates)\n";
+        let found = parse_pkcon(fedora);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[1].kind.as_str(), found[1].name.as_str(), found[1].version.as_str(), found[1].data.as_str()),
+            ("Security", "xz-libs", "1:5.8.1-4.fc41", "updates")
+        );
+        let debian = "Results:\nInstalled    base-files-13.8+deb13u8.amd64 (auto:debian-stable-main)\nDownloaded   nano-8.4-1+deb13u1.amd64 (+manual:debian-stable-main)\n             nano-8.4-1+deb13u1.amd64 (+manual:debian-stable-main)\nInstalled    adduser-3.152.all (auto:debian-stable-main)\n";
+        let names: Vec<(String, String)> = parse_pkcon(debian).into_iter().map(|p| (p.name, p.version)).collect();
+        assert_eq!(names, [("base-files", "13.8+deb13u8"), ("nano", "8.4-1+deb13u1"), ("adduser", "3.152")].map(|(a, b)| (a.to_string(), b.to_string())));
+        assert!(parse_pkcon("Status: \tFinished\n").is_empty(), "no Results: section");
+    }
+
+    #[test]
+    fn packagekit_system_update_has_no_pacman_steps() {
+        let (script, names) = update_script(&UpdatePlan { system: true, family: Family::Rpm, flatpak: true, ..Default::default() });
+        assert_eq!(names, ["System packages", "Flatpak apps"]);
+        assert!(script.contains("pkcon update -y") && !script.contains("pacman") && !script.contains("HOWLSTORE_ROOT"));
+        let url = "https://github.com/LaskyWolf/howlstore/archive/refs/tags/v9.0.0.tar.gz";
+        let (script, _) = update_script(&UpdatePlan { family: Family::Deb, self_url: Some(url.into()), ..Default::default() });
+        assert!(script.contains("releases/download/v9.0.0/howlstore-amd64.deb") && script.contains("pkcon install-local -y"));
+        assert!(!script.contains("makepkg") && !script.contains("HOWLSTORE_ROOT"), "no building or root helper outside Arch");
+        let (script, names) = update_script(&UpdatePlan { family: Family::Other, self_url: Some(url.into()), ..Default::default() });
+        assert!(names.is_empty() && !script.contains("curl"), "no package for this system: no step");
+    }
 
     #[test]
     fn arch_and_flatpak_updates() {
@@ -269,7 +355,7 @@ mod tests {
     #[test]
     fn full_run_order_and_failures() {
         let stubs = Stubs::new();
-        let plan = UpdatePlan { system: true, aur: true, devel: true, flatpak: true, app_images: true, self_url: None };
+        let plan = UpdatePlan { system: true, aur: true, devel: true, flatpak: true, app_images: true, self_url: None, family: Family::Arch };
         let (full, names) = update_script(&plan);
         assert_eq!(names, ["System packages", "Cache and services", "AUR packages", "Flatpak apps", "AppImages", "Orphan packages"]);
         let image = "abc\thttps://x/Foo.AppImage\tFoo/Bar";
@@ -321,7 +407,7 @@ mod tests {
         let stubs = Stubs::new();
         let url = "https://github.com/LaskyWolf/howlstore/archive/refs/tags/v9.9.9.tar.gz";
         let (with_self, names) =
-            update_script(&UpdatePlan { system: true, aur: true, devel: true, flatpak: true, app_images: true, self_url: Some(url.into()) });
+            update_script(&UpdatePlan { system: true, aur: true, devel: true, flatpak: true, app_images: true, self_url: Some(url.into()), family: Family::Arch });
         assert_eq!(&names[names.len() - 2..], ["Orphan packages", "HowlStore"]);
         assert!(at(&with_self, "==> HowlStore") > at(&with_self, "==> Orphan packages"));
         let (_, names) =

@@ -7,6 +7,7 @@ import QtQuick.Layouts
 // While the operation runs, closing the window only hides it.
 Window {
     id: window
+    FocusColours { window: window }
     Shortcut { sequences: [StandardKey.Cancel]; onActivated: window.close() }  // Escape, as a QDialog
     property var store
     property var catalog            // Opens an installed app

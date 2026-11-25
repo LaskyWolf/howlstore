@@ -5,6 +5,7 @@ import QtQuick.Layouts
 // What System Update does, shown before it starts. `accepted` gives the two choices.
 Window {
     id: dialog
+    FocusColours { window: dialog }
     property string summary
     property int aurCount: 0
     property bool hasParu: false

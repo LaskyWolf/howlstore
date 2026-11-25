@@ -1,4 +1,5 @@
-//! AppStream catalogues: the descriptions, icons and screenshots of apps, published by Arch (`archlinux-appstream-data`),
+//! AppStream catalogues: the descriptions, icons and screenshots of apps, published by the system (Arch's
+//! `archlinux-appstream-data`, Fedora's `appstream-data`, Debian's DEP-11 files in [`crate::dep11`]),
 //! by every Flatpak remote, and by HowlStore itself for apps nobody else describes.
 //!
 //! The files are read as a stream: Flathub's catalogue is about 50 MB of XML, and a tree of it would need several
@@ -81,6 +82,12 @@ impl Component {
         found
     }
 
+    /// For catalogues without icon files (Debian's, by default): the largest https icon, else the theme icon name.
+    pub fn fallback_icon(&self) -> Option<&str> {
+        let remote = self.icons.iter().filter(|i| i.kind == "remote" && i.value.starts_with("https://")).max_by_key(|i| i.width);
+        remote.or_else(|| self.icons.iter().find(|i| i.kind == "stock")).map(|i| i.value.as_str())
+    }
+
     /// Up to `limit` https screenshot addresses, each the image closest to 900 × 500.
     pub fn screenshot_urls(&self, limit: usize) -> Vec<String> {
         self.screenshots
@@ -133,7 +140,7 @@ impl Language {
     }
 
     /// 0 = not this language; otherwise higher is better.
-    fn score(&self, lang: Option<&str>) -> u8 {
+    pub(crate) fn score(&self, lang: Option<&str>) -> u8 {
         match lang {
             None | Some("") => 1,
             Some(l) if !self.full.is_empty() && l == self.full => 3,
@@ -167,7 +174,14 @@ impl Localised {
 pub fn read_catalogue(path: &Path, icon_root: Option<PathBuf>, language: &Language) -> Result<Vec<Component>, String> {
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let reader: Box<dyn Read> = if path.extension().is_some_and(|e| e == "gz") { Box::new(GzDecoder::new(file)) } else { Box::new(file) };
-    parse_catalogue(BufReader::new(reader), icon_root, language).map_err(|e| format!("{}: {e}", path.display()))
+    let name = path.to_string_lossy();
+    let found = if name.ends_with(".yml") || name.ends_with(".yml.gz") {
+        crate::dep11::parse_dep11(BufReader::new(reader), language)
+    } else {
+        parse_catalogue(BufReader::new(reader), language).map_err(|e| e.to_string())
+    };
+    let found = found.map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(found.into_iter().map(|c| Component { icon_root: icon_root.clone(), ..c }).collect())
 }
 
 /// Writes the XML of an element's children back as text: the markup of descriptions.
@@ -259,7 +273,7 @@ fn skip<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -> Result<(), qui
     }
 }
 
-pub fn parse_catalogue<R: BufRead>(input: R, icon_root: Option<PathBuf>, language: &Language) -> Result<Vec<Component>, quick_xml::Error> {
+pub fn parse_catalogue<R: BufRead>(input: R, language: &Language) -> Result<Vec<Component>, quick_xml::Error> {
     let mut reader = Reader::from_reader(input);
     let mut buf = Vec::new();
     let mut origin = String::new();
@@ -274,7 +288,7 @@ pub fn parse_catalogue<R: BufRead>(input: R, icon_root: Option<PathBuf>, languag
                 let mut scratch = Vec::new();
                 let component = parse_component(&mut reader, &mut scratch, language)?;
                 if kind == "desktop-application" || kind == "desktop" {
-                    components.push(Component { origin: origin.clone(), icon_root: icon_root.clone(), ..component });
+                    components.push(Component { origin: origin.clone(), ..component });
                 }
             }
             Event::Eof => break,
@@ -419,7 +433,7 @@ fn releases<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language: &La
 }
 
 /// "2024-05-17" (or a longer ISO date) to seconds since 1970, midnight UTC.
-fn date_seconds(date: &str) -> Option<i64> {
+pub(crate) fn date_seconds(date: &str) -> Option<i64> {
     let mut parts = date.get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
     let y = if month <= 2 { year - 1 } else { year };
@@ -486,11 +500,13 @@ pub fn catalogue_files(home: &Path, extra: &[PathBuf]) -> Vec<CatalogueFile> {
     let os_roots = [
         PathBuf::from("/usr/share/swcatalog"),
         PathBuf::from("/var/cache/swcatalog"),
+        PathBuf::from("/var/lib/swcatalog"),
         PathBuf::from("/usr/share/app-info"),
         PathBuf::from("/var/cache/app-info"),
+        PathBuf::from("/var/lib/app-info"),
     ];
     for root in os_roots.iter().chain(extra) {
-        for folder in ["xml", "xmls"] {
+        for folder in ["xml", "xmls", "yaml"] {
             let Ok(entries) = fs::read_dir(root.join(folder)) else { continue };
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| is_catalogue(p)).collect();
             paths.sort();
@@ -515,7 +531,7 @@ pub fn catalogue_files(home: &Path, extra: &[PathBuf]) -> Vec<CatalogueFile> {
 
 fn is_catalogue(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    name.ends_with(".xml") || name.ends_with(".xml.gz")
+    [".xml", ".xml.gz", ".yml", ".yml.gz"].iter().any(|end| name.ends_with(end))
 }
 
 /// Every desktop app of every catalogue file. Files that cannot be read are reported, the rest still load.
@@ -584,20 +600,20 @@ mod tests {
 
     #[test]
     fn components_with_their_language() {
-        let it = parse_catalogue(CATALOGUE.as_bytes(), None, &Language::new("it_IT.UTF-8")).unwrap();
+        let it = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("it_IT.UTF-8")).unwrap();
         assert_eq!(it.len(), 2); // The runtime is not an app
         let krita = &it[0];
         assert_eq!((krita.id.as_str(), krita.origin.as_str(), krita.name.as_str()), ("org.kde.krita", "flathub", "Krita IT"));
         assert_eq!(krita.description, "<p>Paint &amp; draw.</p><ul><li>Brushes</li></ul>");
         assert_eq!(krita.keywords, ["dipingere"]);
-        let en = parse_catalogue(CATALOGUE.as_bytes(), None, &Language::new("en_US.UTF-8")).unwrap();
+        let en = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("en_US.UTF-8")).unwrap();
         assert_eq!((en[0].name.as_str(), en[0].keywords.as_slice()), ("Krita", ["paint".to_string()].as_slice()));
         assert_eq!(en[1].name, "Legacy");
     }
 
     #[test]
     fn bundle_links_releases_and_screenshots() {
-        let krita = parse_catalogue(CATALOGUE.as_bytes(), None, &Language::new("C")).unwrap().remove(0);
+        let krita = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("C")).unwrap().remove(0);
         assert_eq!(krita.flatpak_ref(), Some(("org.kde.krita".into(), "stable".into())));
         assert_eq!(krita.desktop_id.as_deref(), Some("org.kde.krita.desktop"));
         assert_eq!(krita.urls[1], ("bugtracker".into(), "https://bugs.kde.org".into()));

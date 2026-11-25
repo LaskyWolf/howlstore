@@ -1,4 +1,5 @@
 import QtQuick
+import org.howlstore.app
 import QtQuick.Controls
 import QtQuick.Layouts
 
@@ -150,7 +151,8 @@ Item {
                                         Layout.minimumHeight: 34
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         ToolTip.visible: hovered && !enabled
-                                        ToolTip.text: "This package updates with System Update, because Arch does not support updating one package alone."
+                                        ToolTip.text: SystemInfo.arch ? "This package updates with System Update, because Arch does not support updating one package alone."
+                                            : "System packages update together with System Update."
                                         onClicked: {
                                             const op = page.updates.updateOneJob(row.modelData.id, row.modelData.source)
                                             if (op !== "") page.window.queueJob(JSON.parse(op).lane, JSON.parse(op))
@@ -192,6 +194,7 @@ Item {
                     required property var modelData
                     required property int index
                     enabled: index === 0 || !page.updates.loading
+                    visible: index !== 0 || SystemInfo.arch  // Orphan packages are a pacman idea
                     Layout.preferredWidth: 38
                     Layout.preferredHeight: 38
                     Accessible.name: modelData[1]
@@ -230,7 +233,8 @@ Item {
             focusPolicy: Qt.StrongFocus
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             ToolTip.visible: hovered
-            ToolTip.text: "Update the system, AUR packages, Flatpak apps and AppImages in one run, then list orphan packages"
+            ToolTip.text: SystemInfo.arch ? "Update the system, AUR packages, Flatpak apps and AppImages in one run, then list orphan packages"
+                : "Update the system, Flatpak apps and AppImages in one run"
             onClicked: page.confirmUpdate()
             contentItem: Item {
                 Row {

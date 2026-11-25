@@ -28,7 +28,6 @@ pub mod qobject {
         #[qproperty(QString, problems)]
         /// JSON array of orphan packages {"name", "size"}
         #[qproperty(QString, orphans)]
-        #[qproperty(bool, orphans_loading)]
         /// The service restart that follows a System Update is queued; the store restarts after it when it must
         #[qproperty(bool, restart_after_services)]
         type Updates = super::UpdatesRust;
@@ -265,7 +264,8 @@ impl qobject::Updates {
             // The tray's list holds every source but AppImages, without the installed Flatpak versions
             let saved = if use_saved { read_found(&saved_path(), &package_markers(), SAVED_FOR) } else { None };
             let (found, news) = std::thread::scope(|scope| {
-                let news = scope.spawn(|| important_news(&System));
+                // Arch and CachyOS news, for the System Update confirmation
+                let news = scope.spawn(|| if howlstore_system::system::current().is_arch() { important_news(&System) } else { Vec::new() });
                 let found = match &saved {
                     Some((entries, _)) => {
                         let mut found = check_app_images(&System, &images);
@@ -277,7 +277,7 @@ impl qobject::Updates {
                         found.entries = entries;
                         found
                     }
-                    None => check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION")),
+                    None => check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION"), howlstore_system::system::current()),
                 };
                 (found, news.join().unwrap_or_default())
             });
@@ -310,11 +310,11 @@ impl qobject::Updates {
     fn system_update_text(&self, last_update: &QString) -> QString {
         let since = NaiveDate::parse_from_str(&last_update.to_string(), "%Y-%m-%d").ok();
         let headlines = specs::news_since(&self.rust().news, since, Local::now().date_naive());
-        QString::from(&specs::system_update_text(&self.rust().found, &headlines))
+        QString::from(&specs::system_update_text(&self.rust().found, &headlines, howlstore_system::system::current().manager))
     }
 
     fn system_update_job(&self, aur: bool, devel: bool) -> QString {
-        text(&specs::system_update_job(&self.rust().found, aur, devel, &store_program()))
+        text(&specs::system_update_job(&self.rust().found, aur, devel, &store_program(), howlstore_system::system::current()))
     }
 
     fn update_one_job(&self, id: &QString, source: &QString) -> QString {
@@ -323,7 +323,7 @@ impl qobject::Updates {
             .found
             .iter()
             .find(|e| e.id == id && e.source == source)
-            .and_then(|e| specs::update_one_job(e, &store_program()))
+            .and_then(|e| specs::update_one_job(e, &store_program(), howlstore_system::system::current().family))
             .map_or_else(QString::default, |job| text(&job))
     }
 
@@ -332,7 +332,7 @@ impl qobject::Updates {
     }
 
     fn removal_job(&self, app: &QString, extra: bool) -> QString {
-        text(&specs::removal_job(&installed_app(app), extra).unwrap_or_else(|error| json!({ "error": error })))
+        text(&specs::removal_job(&installed_app(app), extra, howlstore_system::system::current().manager).unwrap_or_else(|error| json!({ "error": error })))
     }
 
     fn leftovers(&self, app: &QString) -> QString {
@@ -360,7 +360,7 @@ impl qobject::Updates {
             _ => return text(&json!({ "error": format!("{name} cannot be reinstalled here") })),
         };
         let remotes = if source == "Flatpak" { flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default() } else { Vec::new() };
-        match install_job(&name, &package, true, &remotes) {
+        match install_job(&name, &package, true, &remotes, howlstore_system::system::current().manager) {
             Ok((lane, spec)) => text(&json!({ "lane": lane, "title": spec.title, "program": spec.program, "args": spec.args, "steps": spec.steps })),
             Err(error) => text(&json!({ "error": error })),
         }
@@ -484,13 +484,13 @@ impl qobject::Updates {
         if self.rust().orphans_loading {
             return;
         }
-        self.as_mut().set_orphans_loading(true);
+        self.as_mut().rust_mut().orphans_loading = true;
         let thread = self.qt_thread();
         std::thread::spawn(move || {
             let found: Vec<Value> = aur_remote::orphans(&System).iter().map(|o| json!({ "name": o.name, "size": o.size })).collect();
             let _ = thread.queue(move |mut updates| {
                 updates.as_mut().set_orphans(text(&Value::from(found)));
-                updates.as_mut().set_orphans_loading(false);
+                updates.as_mut().rust_mut().orphans_loading = false;
                 updates.orphans_found();
             });
         });

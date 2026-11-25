@@ -8,7 +8,9 @@ use howlstore_core::catalog::{
     gunzip, normalize_component_id, parse_aur_dump, parse_sync_packages, read_aur_cache, write_aur_cache, AurEntry, CatalogApp, Link, MetadataOrigin, Package,
     Release, RepoPackage, Source,
 };
+use howlstore_core::distro::{Distro, Family, Manager};
 use howlstore_core::merge::{load_merge_overrides, merge_catalog, MergeOverrides, MergeStats};
+use howlstore_core::updates::parse_pkcon;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,8 +33,58 @@ pub fn metadata_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Packages of every enabled repository, in pacman's repository order.
-pub fn load_repos(sources: &dyn Sources) -> Result<Vec<RepoPackage>, String> {
+/// Packages of every enabled repository: pacman's in repository order, apt's, or PackageKit's (installed and available).
+pub fn load_repos(sources: &dyn Sources, distro: &Distro) -> Result<Vec<RepoPackage>, String> {
+    match (distro.manager, distro.family) {
+        (Manager::Pacman, _) => load_pacman_repos(sources),
+        // PackageKit's apt backend takes about a minute to list every package; apt itself under a second
+        (Manager::PackageKit, Family::Deb) => load_apt_repos(sources),
+        (Manager::PackageKit, _) => load_packagekit_repos(sources),
+        (Manager::None, _) => Ok(Vec::new()),
+    }
+}
+
+/// `apt list` lines read "nano/stable,now 8.4-1 amd64 [installed]"; the first suite names the repository.
+fn load_apt_repos(sources: &dyn Sources) -> Result<Vec<RepoPackage>, String> {
+    let out = sources.run("apt", &["list"]);
+    if !out.ok() {
+        return Err(format!("Cannot list repository packages: {}", out.stderr.trim()));
+    }
+    let packages = out.stdout.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (name, suites) = fields.next()?.split_once('/')?;
+        let version = fields.next()?;
+        let repo = suites.split(',').next().unwrap_or_default();
+        Some(RepoPackage { name: name.into(), repo: repo.into(), version: version.into(), description: String::new(), url: String::new() })
+    });
+    Ok(packages.collect())
+}
+
+/// One entry per name. PackageKit lists an installed package and its newer version apart; the repository name wins
+/// over "installed". The data field reads "auto:debian-stable-main" on Debian.
+fn load_packagekit_repos(sources: &dyn Sources) -> Result<Vec<RepoPackage>, String> {
+    let out = sources.run("pkcon", &["get-packages", "--plain"]);
+    if !out.ok() {
+        return Err(format!("Cannot list repository packages: {}", out.stderr.trim()));
+    }
+    let mut best: Vec<RepoPackage> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for p in parse_pkcon(&out.stdout) {
+        let repo = p.data.trim_start_matches('+').rsplit(':').next().unwrap_or_default().to_string();
+        let package = RepoPackage { name: p.name, repo, version: p.version, description: String::new(), url: String::new() };
+        match index.get(&package.name) {
+            Some(&at) if best[at].repo == "installed" && package.repo != "installed" => best[at] = package,
+            Some(_) => {}
+            None => {
+                index.insert(package.name.clone(), best.len());
+                best.push(package);
+            }
+        }
+    }
+    Ok(best)
+}
+
+fn load_pacman_repos(sources: &dyn Sources) -> Result<Vec<RepoPackage>, String> {
     let order = sources.run("pacman-conf", &["--repo-list"]);
     if !order.ok() {
         return Err(format!("Cannot read the pacman repository list: {}", order.stderr.trim()));
@@ -156,7 +208,7 @@ pub struct Parts {
 pub struct Catalogue {
     pub apps: Vec<CatalogApp>,
     pub stats: MergeStats,
-    /// archlinux-appstream-data is not installed: repo apps show without descriptions or icons.
+    /// The system's app catalogue is not installed: repo apps show without descriptions or icons.
     pub os_metadata_missing: bool,
 }
 
@@ -233,6 +285,9 @@ pub fn assemble(parts: &Parts) -> Catalogue {
                 .collect();
         }
         app.icon_path = component.cached_icon().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if app.icon_path.is_empty() {
+            app.icon = component.fallback_icon().unwrap_or_default().to_string();
+        }
         app.screenshots = component.screenshot_urls(4);
         app.origin = if overlay { MetadataOrigin::Overlay } else { MetadataOrigin::AppStream };
         apps.push(app);
@@ -270,9 +325,17 @@ pub fn load(sources: &dyn Sources, cache_dir: &Path, language: &Language) -> (Ca
     let mut problems = Vec::new();
     let parts = std::thread::scope(|scope| {
         let components = scope.spawn(|| appstream::load_all(&appstream::catalogue_files(&crate::paths::home(), &dirs), language));
-        let repos = scope.spawn(|| load_repos(sources));
+        let distro = crate::system::current();
+        let repos = scope.spawn(|| load_repos(sources, distro));
         let offers = scope.spawn(|| load_flatpak_offers(sources));
-        let aur = scope.spawn(|| load_aur(cache_dir, |since| http::get_if_modified(AUR_DUMP_URL, since, Duration::from_secs(60))));
+        // The AUR builds Arch packages: elsewhere its index is not downloaded
+        let aur = scope.spawn(|| {
+            if distro.is_arch() {
+                load_aur(cache_dir, |since| http::get_if_modified(AUR_DUMP_URL, since, Duration::from_secs(60)))
+            } else {
+                Default::default()
+            }
+        });
         let (components, catalogue_problems) = components.join().unwrap_or_default();
         problems.extend(catalogue_problems.into_iter().map(|p| format!("Cannot read a catalogue: {p}")));
         let repos = repos.join().unwrap_or_else(|_| Err("The repository list stopped unexpectedly".into())).unwrap_or_else(|e| {
@@ -313,6 +376,10 @@ mod tests {
         Output { code: 0, stdout: stdout.into(), stderr: String::new() }
     }
 
+    fn on(family: Family, manager: Manager) -> Distro {
+        Distro { family, manager, name: String::new() }
+    }
+
     #[test]
     fn repos_flatpak_offers_and_remotes() {
         let fake = Fake(HashMap::from([
@@ -320,12 +387,25 @@ mod tests {
             ("expac", ok("extra\tkrita\t5.2-1\tPaint\thttps://krita.org\n")),
             ("flatpak", ok("org.kde.krita\tstable\tflathub\t5.2.9\n")),
         ]));
-        assert_eq!(load_repos(&fake).unwrap()[0].name, "krita");
+        assert_eq!(load_repos(&fake, &on(Family::Arch, Manager::Pacman)).unwrap()[0].name, "krita");
         assert_eq!(load_flatpak_offers(&fake).unwrap()["org.kde.krita/stable"], ("flathub".to_string(), "5.2.9".to_string()));
         let remotes = Fake(HashMap::from([("flatpak", ok("flathub\tsystem\nmine\tuser\nold\tsystem,disabled\n"))]));
         assert_eq!(flatpak_remotes(&remotes).unwrap(), (vec!["mine".to_string()], vec!["flathub".to_string()]));
         let no_expac = Fake(HashMap::from([("pacman-conf", ok("core\n"))]));
-        assert!(load_repos(&no_expac).unwrap_err().contains("need expac"));
+        assert!(load_repos(&no_expac, &on(Family::Arch, Manager::Pacman)).unwrap_err().contains("need expac"));
+    }
+
+    #[test]
+    fn packagekit_repos_prefer_the_repository_name() {
+        let fedora = "Results:\nInstalled    gimp-3.0.2-1.fc41.x86_64 (installed)\nAvailable    gimp-3.0.4-1.fc41.x86_64 (updates)\nAvailable    krita-1:5.2.9-1.fc41.x86_64 (fedora)\n";
+        let repos = load_repos(&Fake(HashMap::from([("pkcon", ok(fedora))])), &on(Family::Rpm, Manager::PackageKit)).unwrap();
+        let rows: Vec<_> = repos.iter().map(|p| (p.name.as_str(), p.repo.as_str(), p.version.as_str())).collect();
+        assert_eq!(rows, [("gimp", "updates", "3.0.4-1.fc41"), ("krita", "fedora", "1:5.2.9-1.fc41")]);
+        let debian = "Listing...\nnano/stable,now 8.4-1+deb13u1 amd64 [installed]\n0ad-data/stable 0.27.0-1 all\n";
+        let repos = load_repos(&Fake(HashMap::from([("apt", ok(debian))])), &on(Family::Deb, Manager::PackageKit)).unwrap();
+        let rows: Vec<_> = repos.iter().map(|p| (p.name.as_str(), p.repo.as_str(), p.version.as_str())).collect();
+        assert_eq!(rows, [("nano", "stable", "8.4-1+deb13u1"), ("0ad-data", "stable", "0.27.0-1")]);
+        assert!(load_repos(&Fake(HashMap::new()), &on(Family::Other, Manager::None)).unwrap().is_empty());
     }
 
     fn component(id: &str, origin: &str, pkgnames: &[&str], bundle: Option<&str>) -> Component {

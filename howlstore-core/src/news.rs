@@ -59,9 +59,6 @@ pub const NEWS_SOURCES: &[NewsSource] = &[
 /// Only the newest items of each source are kept, so one busy site cannot fill the page.
 pub const NEWS_PER_SOURCE: usize = 12;
 
-/// The topics in the order the filter shows them.
-pub const NEWS_TOPIC_NAMES: [&str; 6] = ["Security", "Gaming", "Desktop", "Hardware", "Apps", "Linux"];
-
 /// Collapses every run of whitespace to one space and trims the ends, like `QString::simplified`.
 fn simplified(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

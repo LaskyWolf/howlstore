@@ -13,7 +13,7 @@ fn main() {
         .qt_module("Widgets")
         .qt_module("Quick")
         .qt_module("DBus")
-        .files(["src/store.rs", "src/catalog.rs", "src/updates.rs", "src/news.rs", "src/aur.rs", "src/shell.rs", "src/dialogs.rs"])
+        .files(["src/store.rs", "src/catalog.rs", "src/updates.rs", "src/news.rs", "src/aur.rs", "src/shell.rs", "src/dialogs.rs", "src/system_info.rs"])
         .include_dir("cpp")
         .cpp_file("cpp/shell.cpp")
         .build();

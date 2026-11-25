@@ -17,7 +17,7 @@ pub mod qobject {
         #[qproperty(bool, ready)]
         /// Problems of the last load, one per line
         #[qproperty(QString, problems)]
-        /// archlinux-appstream-data is missing: repository apps have no icons or descriptions
+        /// The system's app catalogue is missing: repository apps have no icons or descriptions
         #[qproperty(bool, metadata_missing)]
         /// The rankings come from the saved copy
         #[qproperty(bool, offline)]
@@ -25,7 +25,6 @@ pub mod qobject {
         #[qproperty(i32, revision)]
         /// JSON {"apps", "appsTotal", "others", "othersTotal"}: the answer to the last `search`
         #[qproperty(QString, results)]
-        #[qproperty(bool, searching)]
         /// JSON {"key", "ratings", "permissions"} for the app `load_extras` was last called for
         #[qproperty(QString, extras)]
         type Catalog = super::CatalogRust;
@@ -188,7 +187,6 @@ pub struct CatalogRust {
     offline: bool,
     revision: i32,
     results: QString,
-    searching: bool,
     extras: QString,
     now: Snapshot,
     installed_text: String,
@@ -463,16 +461,14 @@ impl qobject::Catalog {
         // ponytail: every search runs to the end even when a newer one replaced it; cancel stale ones if typing feels slow.
         let serial = self.rust().search_serial + 1;
         self.as_mut().rust_mut().search_serial = serial;
-        self.as_mut().set_searching(true);
         let now = self.rust().now.clone();
         let (query, source, category) = (query.to_string(), source.to_string(), category.to_string());
         let thread = self.qt_thread();
         std::thread::spawn(move || {
             let text = now.search(&query, &source, &category, sort, apps_limit, others_limit);
-            let _ = thread.queue(move |mut catalog| {
+            let _ = thread.queue(move |catalog| {
                 if catalog.rust().search_serial == serial {
-                    catalog.as_mut().set_results(QString::from(&text));
-                    catalog.set_searching(false);
+                    catalog.set_results(QString::from(&text));
                 }
             });
         });
@@ -626,7 +622,7 @@ impl qobject::Catalog {
             }
             let thread = self.qt_thread();
             std::thread::spawn(move || {
-                let found = installed::about_installed(&System, &id, &name, &source).unwrap_or_default();
+                let found = installed::about_installed(&System, &id, &name, &source, howlstore_system::system::current().family).unwrap_or_default();
                 let _ = thread.queue(move |mut catalog| {
                     catalog.as_mut().rust_mut().about.insert(key, found);
                     catalog.bump();
@@ -666,7 +662,7 @@ impl qobject::Catalog {
         let action = action.to_string();
         if action == "Remove" {
             let Some(package) = this.installed_package(&app) else { return error(format!("{} is not installed", app.name)) };
-            return match remove_job(&app.name, package, remove_unused) {
+            return match remove_job(&app.name, package, remove_unused, howlstore_system::system::current().manager) {
                 Ok((lane, spec)) => QString::from(&spec_json(lane, &spec).to_string()),
                 Err(e) => error(e),
             };
@@ -677,7 +673,7 @@ impl qobject::Catalog {
         if package.source == Source::Aur {
             return QString::from(&json!({ "aur": package.name }).to_string());
         }
-        match install_job(&app.name, package, action == "Reinstall", &this.data.remotes) {
+        match install_job(&app.name, package, action == "Reinstall", &this.data.remotes, howlstore_system::system::current().manager) {
             Ok((lane, spec)) => QString::from(&spec_json(lane, &spec).to_string()),
             Err(e) => error(e),
         }

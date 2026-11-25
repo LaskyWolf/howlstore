@@ -9,6 +9,7 @@ import QtCore
 // ticked choices (one bool each) and the chosen leftover paths. Whoever queues the removal then calls follow(id).
 Window {
     id: window
+    FocusColours { window: window }
     Shortcut { sequences: [StandardKey.Cancel]; onActivated: window.close() }  // Escape, as a QDialog
     property var store
     property var registry           // The main window: its jobWindows lists the window that follows each operation

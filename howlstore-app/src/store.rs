@@ -209,9 +209,7 @@ impl qobject::Store {
     }
 
     fn check_reboot(mut self: Pin<&mut Self>) {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        let modules = std::path::Path::new("/usr/lib/modules");
-        if self.rust().reboot_checked || !modules.is_dir() || modules.join(release.trim()).join("vmlinuz").exists() {
+        if self.rust().reboot_checked || !reboot_needed(howlstore_system::system::current().family) {
             return;
         }
         self.as_mut().rust_mut().reboot_checked = true;
@@ -220,7 +218,12 @@ impl qobject::Store {
             // --wait keeps the notification's button working and prints the action picked
             let picked = std::process::Command::new("notify-send")
                 .args(["--app-name=HowlStore", "--icon=system-reboot", "--hint=string:desktop-entry:io.github.laskywolf.HowlStore"])
-                .args(["--action=restart=Restart now", "--wait", "Restart to finish the update", "A new kernel was installed. Restart when you are ready."])
+                .args([
+                    "--action=restart=Restart now",
+                    "--wait",
+                    "Restart to finish the update",
+                    "A new kernel or system library was installed. Restart when you are ready.",
+                ])
                 .output();
             let _ = thread.queue(move |store| match picked {
                 Ok(out) if out.status.success() => {
@@ -282,5 +285,21 @@ impl qobject::Store {
                 store.set_installed_loading(false);
             });
         });
+    }
+}
+
+/// A new kernel or core library waits for a restart. Arch: the running kernel's modules were removed by the upgrade.
+/// Debian: the packages wrote /run/reboot-required. Fedora: `needs-restarting -r` (dnf-utils) exits with 1.
+fn reboot_needed(family: howlstore_core::distro::Family) -> bool {
+    use howlstore_core::distro::Family;
+    match family {
+        Family::Arch => {
+            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+            let modules = std::path::Path::new("/usr/lib/modules");
+            modules.is_dir() && !modules.join(release.trim()).join("vmlinuz").exists()
+        }
+        Family::Deb => std::path::Path::new("/run/reboot-required").exists(),
+        Family::Rpm => std::process::Command::new("needs-restarting").arg("-r").output().is_ok_and(|out| out.status.code() == Some(1)),
+        Family::Other => false,
     }
 }

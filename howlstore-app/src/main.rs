@@ -4,6 +4,7 @@ mod dialogs;
 mod news;
 mod shell;
 mod store;
+mod system_info;
 mod updates;
 
 use howlstore_core::appimage_import::{import_app_image, replace_app_image};
@@ -64,7 +65,7 @@ fn notice(entries: &[UpdateEntry]) -> Option<(String, String)> {
 /// them when it opens. The same list never notifies twice. A click on the notification opens the Updates page.
 fn check_updates() -> i32 {
     use howlstore_system::update_check::{check_all, System};
-    let found = check_all(&System, &Default::default(), &[], env!("CARGO_PKG_VERSION"));
+    let found = check_all(&System, &Default::default(), &[], env!("CARGO_PKG_VERSION"), howlstore_system::system::current());
     // The store shows this list when it opens, instead of checking again; a source that failed leaves it to the store
     if found.problems.is_empty() {
         let _ = howlstore_system::update_check::save_found(&howlstore_system::update_check::saved_path(), &found.entries);
@@ -72,6 +73,10 @@ fn check_updates() -> i32 {
     // The tray reads this line
     println!("{}", found.entries.len());
     let _ = std::io::Write::flush(&mut std::io::stdout());
+    // No session bus (an SSH shell, a container): nothing can show the notification, and notify-send --wait would wait forever
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        return 0;
+    }
     let list: String = found.entries.iter().map(|e| format!("{} {} {}\n", e.source, e.id, e.to)).collect();
     let seen = howlstore_system::paths::cache().join("notified-updates");
     if std::fs::read_to_string(&seen).is_ok_and(|old| old == list) {

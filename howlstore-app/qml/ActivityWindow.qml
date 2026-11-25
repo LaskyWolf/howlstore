@@ -5,6 +5,7 @@ import QtQuick.Layouts
 // The modeless Activity window of the sidebar control. Closing it hides it; operations keep running.
 Window {
     id: window
+    FocusColours { window: window }
     Shortcut { sequences: [StandardKey.Cancel]; onActivated: window.close() }  // Escape, as a QDialog
     property var store
     property var records: []    // store.activity, newest first
