@@ -129,7 +129,9 @@ ApplicationWindow {
             if (jobWindows[job.id]) jobWindows[job.id].job = job
             if (job.state === "running" && !seenRunning[job.id]) {
                 seenRunning[job.id] = true
-                if (running.length === 1) showJob(job.id)
+                // Later: the window that queued it (Remove) claims it in jobWindows once queueJob returns
+                const id = job.id
+                if (running.length === 1) Qt.callLater(() => showJob(id))
             }
         }
     }

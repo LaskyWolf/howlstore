@@ -28,7 +28,6 @@ Window {
 
     title: "Remove " + appName
     flags: Qt.Dialog
-    modality: confirming ? Qt.WindowModal : Qt.NonModal
     color: palette.window
     width: 440
     readonly property int fitHeight: layout.implicitHeight + 28
