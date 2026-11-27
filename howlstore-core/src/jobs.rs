@@ -124,11 +124,15 @@ pub struct JobSpec {
     pub cwd: Option<PathBuf>,
 }
 
-/// The store's root helper, run with pkexec. Installed, polkit gives its password dialog the store's own messages; a build
-/// that is not installed uses the copy in the source tree, and Plasma shows its generic pkexec prompt.
+/// The store's root helper, run with pkexec. Installed, polkit gives its password dialog the store's own messages. A debug
+/// build that is not installed uses the copy in the source tree, and Plasma shows its generic pkexec prompt; a release build
+/// never does, since that copy may be writable by the user.
+#[cfg(test)]
+pub(crate) const SOURCE_HELPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../packaging/howlstore-root");
+
 pub fn root_helper() -> String {
     const INSTALLED: &str = "/usr/lib/howlstore/howlstore-root";
-    if Path::new(INSTALLED).is_file() {
+    if Path::new(INSTALLED).is_file() || !cfg!(debug_assertions) {
         INSTALLED.into()
     } else {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../packaging/howlstore-root").into()
@@ -322,7 +326,7 @@ mod tests {
         let run = |args: &[&str]| {
             let _ = fs::remove_file(&log);
             let status =
-                Command::new(root_helper()).args(args).env("PATH", format!("{}:/usr/bin:/bin", bin.path().display())).env("LOG", &log).output().unwrap().status;
+                Command::new(SOURCE_HELPER).args(args).env("PATH", format!("{}:/usr/bin:/bin", bin.path().display())).env("LOG", &log).output().unwrap().status;
             (status.code().unwrap_or(-1), fs::read_to_string(&log).unwrap_or_default())
         };
         let (package, link) = (package.to_str().unwrap(), link.to_str().unwrap());
@@ -348,7 +352,17 @@ mod tests {
             assert_eq!(run(&refused), (2, String::new()), "{refused:?}");
         }
         assert_eq!(run(&["install", "krita"]), (0, "pacman -S --noconfirm --needed -- krita\n".into()));
-        assert_eq!(run(&["install-files", "--needed", package]), (0, format!("pacman -U --noconfirm --needed -- {package}\n")));
-        assert_eq!(run(&["install-self", &howl]), (0, format!("pacman -U --noconfirm --ask 4 -- {howl}\n")));
+        // The helper installs its own copy of each file, from a folder only it can open, in the order given
+        let copy_of = |path: &str| format!("/0/{}", Path::new(path).file_name().unwrap().to_string_lossy());
+        let (code, log) = run(&["install-files", "--needed", package]);
+        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --needed -- /") && log.ends_with(&format!("{}\n", copy_of(package))) && !log.contains(package));
+        let (code, log) = run(&["install-files", "--needed", &other, "--deps", package]);
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(code == 0 && lines.len() == 2, "{log}");
+        assert!(lines[0].starts_with("pacman -U --noconfirm --asdeps --needed -- /") && lines[0].ends_with(&format!("/1/{}", Path::new(package).file_name().unwrap().to_string_lossy())));
+        assert!(lines[1].starts_with("pacman -U --noconfirm --needed -- /") && lines[1].ends_with(&copy_of(&other)));
+        assert_eq!(run(&["install-files", "--deps", package]).0, 2); // No main package
+        let (code, log) = run(&["install-self", &howl]);
+        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --ask 4 -- /") && log.ends_with(&format!("{}\n", copy_of(&howl))) && !log.contains(&howl));
     }
 }

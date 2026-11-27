@@ -54,7 +54,7 @@ Window {
         }
         Note {
             visible: aurBox.visible
-            text: "AUR packages are built on this computer from recipes anyone can publish. Updates are built without the review step the store asks for on a first install."
+            text: "AUR packages are built on this computer from recipes anyone can publish. Each update's recipe is shown before it is built, with what changed since you last approved it."
         }
         CheckBox {
             id: develBox
@@ -65,7 +65,7 @@ Window {
         Note {
             visible: develBox.visible
             text: "Packages whose name ends in -git, -svn or -hg are built from the newest source code instead of a release. Their version number rarely changes, so the list cannot show when they have news. "
-                  + "With this option paru asks each project whether it has new commits and rebuilds the ones that do. It takes longer, and a rebuild can compile for several minutes."
+                  + "With this option paru asks each project whether it has new commits, and the ones that do are reviewed and rebuilt. It takes longer, and a rebuild can compile for several minutes."
         }
         RowLayout {  // QDialogButtonBox in the KDE order: the action, then Cancel
             Layout.topMargin: 6

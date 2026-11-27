@@ -131,7 +131,7 @@ pub fn package_markers() -> Vec<PathBuf> {
 
 pub fn save_found(path: &Path, entries: &[UpdateEntry]) -> io::Result<()> {
     let list: Vec<_> =
-        entries.iter().map(|e| serde_json::json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
+        entries.iter().map(|e| serde_json::json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url, "sha1": e.sha1 })).collect();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -162,6 +162,7 @@ pub fn read_found(path: &Path, markers: &[PathBuf], max_age: Duration) -> Option
             to: field(v, "to"),
             source: field(v, "source"),
             url: field(v, "url"),
+            sha1: field(v, "sha1"),
         })
         .collect();
     Some((entries, written))
@@ -188,7 +189,7 @@ fn packagekit_updates(sources: &dyn Sources, family: Family) -> Result<Vec<Updat
             from: installed.get(&p.name).cloned().unwrap_or_default(),
             to: p.version.clone(),
             source: "Arch".into(), // The key every page uses for the system's repository packages
-            url: String::new(),
+            ..Default::default()
         })
         .collect())
 }
@@ -263,6 +264,7 @@ fn check_one(sources: &dyn Sources, image: &InstalledImage) -> Found {
             to: if version.is_empty() { "newer".into() } else { version },
             source: "AppImage".into(),
             url: target.unwrap_or(guessed_url),
+            sha1: newest,
         });
     }
     found
@@ -280,7 +282,7 @@ mod tests {
         let hour = Duration::from_secs(3600);
         std::fs::write(&marker, "").unwrap();
         std::fs::File::options().write(true).open(&marker).unwrap().set_modified(SystemTime::now() - hour).unwrap();
-        let entry = UpdateEntry { id: "linux".into(), name: "linux".into(), from: "1".into(), to: "2".into(), source: "Arch".into(), url: String::new() };
+        let entry = UpdateEntry { id: "linux".into(), name: "linux".into(), from: "1".into(), to: "2".into(), source: "Arch".into(), ..Default::default() };
         save_found(&path, std::slice::from_ref(&entry)).unwrap();
         assert_eq!(read_found(&path, std::slice::from_ref(&marker), hour).map(|(e, _)| e), Some(vec![entry]));
         assert!(read_found(&path, std::slice::from_ref(&marker), Duration::ZERO).is_none(), "too old");

@@ -1,5 +1,6 @@
-//! The step between "Install" on an AUR package and the build. The package and every AUR package it needs are downloaded
-//! and shown one at a time; nothing is built until each is approved, and the build uses exactly the files that were read.
+//! The step between "Install" on an AUR package, or an AUR update, and the build. The packages and every AUR package they
+//! need are downloaded and shown one at a time; nothing is built until each is approved, and the build uses exactly the
+//! files that were read. A package approved before shows what changed since.
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -21,6 +22,11 @@ pub mod qobject {
         /// Starts the review of AUR package `name`. `title` names the app in the operation's title.
         #[qinvokable]
         fn start(self: Pin<&mut AurReview>, name: &QString, title: &QString, reinstall: bool);
+
+        /// Starts the review of the AUR updates `names` (JSON array). `devel`: also the development (-git) packages paru
+        /// finds new commits for.
+        #[qinvokable]
+        fn start_updates(self: Pin<&mut AurReview>, names: &QString, devel: bool);
 
         /// The person read the shown recipe: review the next package, or hand over the build.
         #[qinvokable]
@@ -64,10 +70,13 @@ struct Current {
 }
 
 struct Plan {
-    root: String,
+    /// The packages asked for; the others are AUR packages they need
+    roots: Vec<String>,
     title: String,
     reinstall: bool,
-    queue: VecDeque<String>,
+    update: bool,
+    /// Each package to review, and the one that needs it (`None` for one asked for)
+    queue: VecDeque<(String, Option<String>)>,
     seen: Vec<String>,
     needs: HashMap<String, Vec<String>>,
     files: HashMap<String, ReviewSnapshot>,
@@ -118,8 +127,8 @@ fn unified_diff(old: &str, new: &str) -> String {
 }
 
 /// Downloads and reads one package's build files: everything the review dialog shows. Errors are (title, message).
-fn prepare(name: &str, who: &str, root: &str) -> Result<(Current, serde_json::Value), (String, String)> {
-    let info = aur_info(&System, name).map_err(|e| (format!("Cannot install {root}"), format!("{who}: {e}")))?;
+fn prepare(name: &str, who: &str, failure: &str) -> Result<(Current, serde_json::Value), (String, String)> {
+    let info = aur_info(&System, name).map_err(|e| (failure.to_string(), format!("{who}: {e}")))?;
     let prepared = prepare_aur(&System, &paths::cache(), &info.base).map_err(|e| (format!("Cannot review {name}"), e))?;
     let srcinfo = prepared.snapshot.path().and_then(|p| std::fs::read_to_string(p.join(".SRCINFO")).ok()).unwrap_or_default();
     let dependencies = srcinfo_dependencies(&srcinfo);
@@ -145,25 +154,59 @@ fn prepare(name: &str, who: &str, root: &str) -> Result<(Current, serde_json::Va
 
 impl qobject::AurReview {
     fn start(mut self: Pin<&mut Self>, name: &QString, title: &QString, reinstall: bool) {
-        if self.rust().busy || self.rust().plan.is_some() {
+        if self.rust().busy || self.rust().plan.is_some() || !self.as_mut().has_chroot_tools() {
             return;
         }
-        for tool in ["mkarchroot", "makechrootpkg", "arch-nspawn"] {
-            if find_executable(tool).is_none() {
-                self.failed(
-                    QString::from("Clean chroot tools missing"),
-                    QString::from("AUR packages are built in a clean chroot with the tools of the devtools package.\n\nInstall it, then try again:\n\nsudo pacman -S --needed devtools"),
-                );
-                return;
-            }
+        self.begin(vec![name.to_string()], title.to_string(), reinstall, false);
+    }
+
+    fn start_updates(mut self: Pin<&mut Self>, names: &QString, devel: bool) {
+        if self.rust().busy || self.rust().plan.is_some() || !self.as_mut().has_chroot_tools() {
+            return;
         }
-        let root = name.to_string();
+        let names: Vec<String> = serde_json::from_str(&names.to_string()).unwrap_or_default();
+        self.as_mut().set_busy(true);
+        let thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let mut roots: Vec<String> = names.into_iter().filter(|n| howlstore_core::packages::valid_package_name(n)).collect();
+            if devel {
+                // paru asks each development package's project for new commits; their version alone does not change
+                let out = command::run("paru", &["-Qua", "--devel"], Duration::from_secs(300));
+                for entry in howlstore_core::updates::parse_arch_updates(&out.stdout, "AUR") {
+                    if !roots.contains(&entry.id) {
+                        roots.push(entry.id);
+                    }
+                }
+            }
+            let _ = thread.queue(move |mut review| {
+                review.as_mut().set_busy(false);
+                if !roots.is_empty() {  // Development packages without new commits leave nothing to do
+                    review.begin(roots, "AUR packages".into(), false, true);
+                }
+            });
+        });
+    }
+
+    /// The tools that build in a clean chroot; tells the person what to install when one is missing.
+    fn has_chroot_tools(self: Pin<&mut Self>) -> bool {
+        if ["mkarchroot", "makechrootpkg", "arch-nspawn"].iter().all(|tool| find_executable(tool).is_some()) {
+            return true;
+        }
+        self.failed(
+            QString::from("Clean chroot tools missing"),
+            QString::from("AUR packages are built in a clean chroot with the tools of the devtools package.\n\nInstall it, then try again:\n\nsudo pacman -S --needed devtools"),
+        );
+        false
+    }
+
+    fn begin(mut self: Pin<&mut Self>, roots: Vec<String>, title: String, reinstall: bool, update: bool) {
         self.as_mut().rust_mut().plan = Some(Plan {
-            root: root.clone(),
-            title: title.to_string(),
+            queue: roots.iter().map(|r| (r.clone(), None)).collect(),
+            seen: roots.clone(),
+            roots,
+            title,
             reinstall,
-            queue: VecDeque::from([root.clone()]),
-            seen: vec![root],
+            update,
             needs: HashMap::new(),
             files: HashMap::new(),
             current: None,
@@ -176,21 +219,22 @@ impl qobject::AurReview {
         let step = {
             let mut rust = self.as_mut().rust_mut();
             rust.plan.as_mut().map(|plan| {
-                plan.queue.pop_front().map(|name| {
-                    let who = if name == plan.root { name.clone() } else { format!("{name} (needed by {})", plan.root) };
-                    (name, who, plan.root.clone())
+                plan.queue.pop_front().map(|(name, parent)| {
+                    let who = parent.map_or_else(|| name.clone(), |parent| format!("{name} (needed by {parent})"));
+                    let failure = if plan.update { "Cannot update the AUR packages".to_string() } else { format!("Cannot install {}", plan.title) };
+                    (name, who, failure)
                 })
             })
         };
         let Some(step) = step else { return };
-        let Some((name, who, root)) = step else {
+        let Some((name, who, failure)) = step else {
             self.build();
             return;
         };
         self.as_mut().set_busy(true);
         let thread = self.qt_thread();
         std::thread::spawn(move || {
-            let result = prepare(&name, &who, &root);
+            let result = prepare(&name, &who, &failure);
             let _ = thread.queue(move |mut review| {
                 review.as_mut().set_busy(false);
                 if review.rust().plan.is_none() {
@@ -225,18 +269,19 @@ impl qobject::AurReview {
             for need in &current.aur_names {
                 if !plan.seen.contains(need) {
                     plan.seen.push(need.clone());
-                    plan.queue.push_back(need.clone());
+                    plan.queue.push_back((need.clone(), Some(current.name.clone())));
                 }
             }
             plan.needs.insert(current.name.clone(), current.aur_names);
             plan.files.insert(current.name, current.prepared.snapshot);
-            (plan.seen.len() > MOST_PACKAGES).then(|| plan.root.clone())
+            // The packages asked for do not count: an update can list many
+            (plan.seen.len() - plan.roots.len() > MOST_PACKAGES).then(|| plan.title.clone())
         };
-        if let Some(root) = too_many {
+        if let Some(what) = too_many {
             self.as_mut().rust_mut().plan = None;
             self.failed(
                 QString::from("Too many AUR dependencies"),
-                QString::from(&format!("{root} needs more than {MOST_PACKAGES} AUR packages. Build it by hand.")),
+                QString::from(&format!("{what} need more than {MOST_PACKAGES} other AUR packages. Build them by hand.")),
             );
             return;
         }
@@ -262,7 +307,15 @@ impl qobject::AurReview {
 
 fn build_spec(plan: &Plan) -> Result<serde_json::Value, (String, String)> {
     let mut items = Vec::new();
-    for name in aur_build_order(&plan.root, &plan.needs) {
+    let mut order: Vec<String> = Vec::new();
+    for root in &plan.roots {
+        for name in aur_build_order(root, &plan.needs) {
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+    }
+    for name in order {
         let snapshot = plan.files.get(&name).cloned().unwrap_or_default();
         review_unchanged(&snapshot).map_err(|e| ("Build files changed".to_string(), format!("{name}: {e}")))?;
         items.push(format!("{name}\t{}", snapshot.path().expect("reviewed").display()));
@@ -273,13 +326,13 @@ fn build_spec(plan: &Plan) -> Result<serde_json::Value, (String, String)> {
     let conf = chroot_pacman_conf(&read("/etc/pacman.conf"), read);
     howlstore_system::http::save(&chroot.join("pacman.conf"), conf.as_bytes())
         .map_err(|e| ("Cannot prepare the build".to_string(), format!("Cannot write {}/pacman.conf: {e}", chroot.display())))?;
-    let root_dir = plan.files.get(&plan.root).and_then(ReviewSnapshot::path).unwrap_or_else(|| Path::new("/").to_path_buf());
-    let mut args = vec!["-c".to_string(), aur_build_script().to_string(), "howl-store-aur".into(), plan.root.clone()];
+    let root_dir = plan.files.get(&plan.roots[0]).and_then(ReviewSnapshot::path).unwrap_or_else(|| Path::new("/").to_path_buf());
+    let mut args = vec!["-c".to_string(), aur_build_script().to_string(), "howl-store-aur".into(), plan.roots.join(" ")];
     args.push(if plan.reinstall { String::new() } else { "--needed".into() });
     args.push(chroot.to_string_lossy().into_owned());
     args.extend(items);
     Ok(json!({
-        "title": format!("Install {} from the AUR", plan.title),
+        "title": if plan.update { "Update AUR packages".to_string() } else { format!("Install {} from the AUR", plan.title) },
         "program": "bash",
         "args": args,
         "cwd": root_dir,

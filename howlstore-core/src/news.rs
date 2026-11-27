@@ -235,7 +235,8 @@ fn element_text(reader: &mut Reader<&[u8]>, empty: bool) -> Option<String> {
 
 /// Every attribute must be well formed, as Qt's reader checks them all.
 fn attributes_ok(element: &BytesStart) -> bool {
-    element.attributes().all(|a| a.is_ok_and(|a| a.unescape_value().is_ok()))
+    // No duplicate-name check: it takes quadratic time on a tag with many attributes (RUSTSEC-2026-0194)
+    element.attributes().with_checks(false).all(|a| a.is_ok_and(|a| a.unescape_value().is_ok()))
 }
 
 fn attribute(element: &BytesStart, name: &str) -> String {
@@ -336,7 +337,7 @@ fn finish(mut item: NewsItem, tags: &[String]) -> Option<NewsItem> {
         item.title = if first.chars().count() > 100 { format!("{}…", first.chars().take(99).collect::<String>().trim_end()) } else { first.to_string() };
     }
     item.topics = news_topics(&item.source, &item.title, &item.summary, tags);
-    (!item.title.is_empty() && item.url.starts_with("http")).then_some(item)
+    (!item.title.is_empty() && (item.url.starts_with("https://") || item.url.starts_with("http://"))).then_some(item)
 }
 
 /// Posts on the CachyOS blog page, which has no feed: each is `<time>date</time> … <h2><a href="/blog/slug">Title</a></h2> … <p>Summary</p>`.

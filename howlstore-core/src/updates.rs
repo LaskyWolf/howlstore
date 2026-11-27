@@ -14,6 +14,8 @@ pub struct UpdateEntry {
     pub to: String,
     pub source: String,
     pub url: String,
+    /// AppImage: the SHA-1 its .zsync file gives for the new file; the update checks the download against it
+    pub sha1: String,
 }
 
 /// `checkupdates` and `paru -Qua` lines: "name old -> new".
@@ -21,7 +23,7 @@ pub fn parse_arch_updates(text: &str, source: &str) -> Vec<UpdateEntry> {
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\S+)\s+(\S+)\s+->\s+(\S+)$").unwrap());
     text.lines()
         .filter_map(|row| LINE.captures(row.trim()))
-        .map(|c| UpdateEntry { id: c[1].into(), name: c[1].into(), from: c[2].into(), to: c[3].into(), source: source.into(), url: String::new() })
+        .map(|c| UpdateEntry { id: c[1].into(), name: c[1].into(), from: c[2].into(), to: c[3].into(), source: source.into(), ..Default::default() })
         .collect()
 }
 
@@ -70,7 +72,7 @@ pub fn parse_flatpak_updates(text: &str, installed_versions: &HashMap<String, St
                 from: installed_versions.get(f[0]).cloned().unwrap_or_default(),
                 to: if to.is_empty() { "newer" } else { to }.into(),
                 source: "Flatpak".into(),
-                url: String::new(),
+                ..Default::default()
             })
         })
         .collect()
@@ -117,6 +119,7 @@ pub fn parse_self_update(release_json: &str, current: &str) -> Option<UpdateEntr
         to: version.into(),
         source: "HowlStore".into(),
         url: format!("{RELEASE_ARCHIVE_PREFIX}{tag}.tar.gz"),
+        ..Default::default()
     })
 }
 
@@ -142,8 +145,6 @@ pub struct UpdatePlan {
     pub system: bool,
     /// Arch updates with pacman; the others through PackageKit, which asks for the password itself
     pub family: Family,
-    pub aur: bool,
-    pub devel: bool,
     pub flatpak: bool,
     pub app_images: bool,
     pub self_url: Option<String>,
@@ -172,26 +173,21 @@ pub fn update_script(plan: &UpdatePlan) -> (String, Vec<String>) {
         section("Cache and services", &mut String::new());
         script.push_str("pkexec \"$HOWLSTORE_ROOT\" upgrade || { echo '==> The system upgrade failed, so nothing else was updated.'; exit 1; }\n");
     }
-    if plan.aur {
-        section("AUR packages", &mut script);
-        let devel = if plan.devel { " --devel" } else { "" };
-        script.push_str(&format!(
-            "if command -v paru >/dev/null; then paru -Sua --noconfirm --skipreview{devel} || {{ echo '==> The AUR update failed.'; fail=1; }}; else echo 'paru is not installed.'; fail=1; fi\n"
-        ));
-    }
     if plan.flatpak {
         section("Flatpak apps", &mut script);
         script.push_str("flatpak update -y --noninteractive || { echo '==> The Flatpak update failed.'; fail=1; }\n");
     }
     if plan.app_images {
         section("AppImages", &mut script);
-        // Each AppImage downloads under its old name, is imported as the new copy, and the old copy goes away.
+        // Each AppImage downloads under its old name over https only, must match the SHA-1 its .zsync file gave, is imported
+        // as the new copy, and the old copy goes away.
         script.push_str(
             "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT\n\
              for item in \"$@\"; do\n\
-             \x20 IFS=$'\\t' read -r id url name <<<\"$item\"\n\
+             \x20 IFS=$'\\t' read -r id url sha1 name <<<\"$item\"\n\
              \x20 echo \"Downloading $name\"; mkdir -p \"$tmp/$id\"; file=\"$tmp/$id/${name//\\//_}.AppImage\"\n\
-             \x20 if curl -fsSL -o \"$file\" \"$url\" && \"$exe\" --import-appimage \"$file\" --replaces \"$id\"; then echo \"Updated $name\"; else echo \"Could not update $name\"; fail=1; fi\n\
+             \x20 if curl -fsSL --proto =https --proto-redir =https -o \"$file\" \"$url\" && [ \"$(sha1sum < \"$file\" | cut -d' ' -f1)\" = \"$sha1\" ] \\\n\
+             \x20   && \"$exe\" --import-appimage \"$file\" --replaces \"$id\"; then echo \"Updated $name\"; else echo \"Could not update $name\"; fail=1; fi\n\
              done\n",
         );
     }
@@ -206,8 +202,9 @@ pub fn update_script(plan: &UpdatePlan) -> (String, Vec<String>) {
         let tag = url.rsplit('/').next().unwrap_or_default().trim_end_matches(".tar.gz");
         script.push_str(&format!(
             "dir=$(mktemp -d); pkg=\"$dir/{package}\"; built='{RELEASE_DOWNLOAD_PREFIX}{tag}/{package}'\n\
-             if curl -fsSL -o \"$pkg\" \"$built\" && curl -fsSL -o \"$pkg.sha256\" \"$built.sha256\" && (cd \"$dir\" && sha256sum -c --status {package}.sha256); then\n\
-             \x20 echo 'Downloaded the package built for this release.'; files=(\"$pkg\")\n"
+             if curl -fsSL -o \"$pkg\" \"$built\" && curl -fsSL -o \"$pkg.sha256\" \"$built.sha256\"; then\n\
+             \x20 if (cd \"$dir\" && sha256sum -c --status {package}.sha256); then echo 'Downloaded the package built for this release.'; files=(\"$pkg\")\n\
+             \x20 else echo 'The downloaded package does not match its checksum, so it is not installed.'; files=(); fi\n"
         ));
         if plan.family == Family::Arch {
             script.push_str(&format!(
@@ -301,7 +298,7 @@ mod tests {
         assert_eq!(parse_services_to_restart(log), ["a.service", "b@1.service"]);
     }
 
-    /// Stand-ins for pkexec, pacman, paru, flatpak, curl and the store, each writing its arguments to $LOG.
+    /// Stand-ins for pkexec, pacman, flatpak, curl and the store, each writing its arguments to $LOG.
     struct Stubs {
         bin: tempfile::TempDir,
     }
@@ -313,9 +310,8 @@ mod tests {
             stubs.stub("pacman", "echo \"pacman $*\" >> \"$LOG\"; [ \"$1\" = -Syu ] && exit ${FAIL_PACMAN:-0}; exit 0\n");
             stubs.stub("paccache", "echo \"paccache $*\" >> \"$LOG\"; echo '==> finished: 2 packages removed'\n");
             stubs.stub("checkservices", "echo \"checkservices $*\" >> \"$LOG\"; echo \"Service 'dbus-broker.service' needs a restart\"; echo \"Service 'bluetooth.service' needs a restart\"; echo \"Service 'bluetooth.service' again\"\n");
-            stubs.stub("paru", "echo \"paru $*\" >> \"$LOG\"; exit ${FAIL_PARU:-0}\n");
             stubs.stub("flatpak", "echo \"flatpak $*\" >> \"$LOG\"\n");
-            stubs.stub("curl", "echo \"curl $*\" >> \"$LOG\"; for last; do :; done; : > \"$3\"\n");
+            stubs.stub("curl", "echo \"curl $*\" >> \"$LOG\"; while [ $# -gt 1 ] && [ \"$1\" != -o ]; do shift; done; [ \"$1\" = -o ] && printf '%s' \"${BODY-}\" > \"$2\"; exit 0\n");
             stubs.stub("woof", "echo \"woof $*\" >> \"$LOG\"\n");
             stubs
         }
@@ -338,7 +334,7 @@ mod tests {
                 .args(args)
                 .env("PATH", path)
                 .env("LOG", &log)
-                .env("HOWLSTORE_ROOT", crate::jobs::root_helper())
+                .env("HOWLSTORE_ROOT", crate::jobs::SOURCE_HELPER)
                 .envs(env.iter().copied())
                 .current_dir(self.bin.path())
                 .output()
@@ -355,26 +351,27 @@ mod tests {
     #[test]
     fn full_run_order_and_failures() {
         let stubs = Stubs::new();
-        let plan = UpdatePlan { system: true, aur: true, devel: true, flatpak: true, app_images: true, self_url: None, family: Family::Arch };
+        let plan = UpdatePlan { system: true, flatpak: true, app_images: true, self_url: None, family: Family::Arch };
         let (full, names) = update_script(&plan);
-        assert_eq!(names, ["System packages", "Cache and services", "AUR packages", "Flatpak apps", "AppImages", "Orphan packages"]);
-        let image = "abc\thttps://x/Foo.AppImage\tFoo/Bar";
+        // AUR updates are not part of it: they go through the review first (aur.rs)
+        assert_eq!(names, ["System packages", "Cache and services", "Flatpak apps", "AppImages", "Orphan packages"]);
+        assert!(!full.contains("paru"));
+        let image = "abc\thttps://x/Foo.AppImage\tda39a3ee5e6b4b0d3255bfef95601890afd80709\tFoo/Bar"; // The SHA-1 of an empty file
         let (code, _, calls) = stubs.run(&full, &[image], &[]);
         assert_eq!(code, 0);
-        assert!(at(&calls, "pacman -Syu --noconfirm") < at(&calls, "paru -Sua --noconfirm --skipreview --devel"));
-        assert!(at(&calls, "paru") < at(&calls, "flatpak update -y --noninteractive"));
+        assert!(at(&calls, "pacman -Syu --noconfirm") < at(&calls, "flatpak update -y --noninteractive"));
         assert!(
-            calls.contains("curl -fsSL -o")
+            calls.contains("curl -fsSL --proto =https --proto-redir =https -o")
                 && calls.contains("woof --import-appimage")
                 && calls.contains("--replaces abc")
                 && calls.contains("Foo_Bar.AppImage")
         );
+        // A download that does not match the SHA-1 is not imported
+        let (code, out, calls) = stubs.run(&full, &[image], &[("BODY", "tampered")]);
+        assert!(code == 1 && out.contains("Could not update Foo/Bar") && !calls.contains("--import-appimage"));
         // Nothing after a failed system upgrade: no cleanup, no AUR
         let (code, _, calls) = stubs.run(&full, &[image], &[("FAIL_PACMAN", "1")]);
         assert_eq!((code, calls.as_str()), (1, "pkexec howlstore-root upgrade\npacman -Syu --noconfirm\n"));
-        // A failed AUR step: the rest still runs, the result reports the failure
-        let (code, _, calls) = stubs.run(&full, &[image], &[("FAIL_PARU", "1")]);
-        assert!(code == 1 && calls.contains("flatpak update") && calls.contains("woof --import-appimage"));
         let (only_apps, names) = update_script(&UpdatePlan { flatpak: true, ..Default::default() });
         assert_eq!(names, ["Flatpak apps"]);
         assert!(!only_apps.contains("pacman") && !only_apps.contains("paru"));
@@ -407,13 +404,15 @@ mod tests {
         let stubs = Stubs::new();
         let url = "https://github.com/LaskyWolf/howlstore/archive/refs/tags/v9.9.9.tar.gz";
         let (with_self, names) =
-            update_script(&UpdatePlan { system: true, aur: true, devel: true, flatpak: true, app_images: true, self_url: Some(url.into()), family: Family::Arch });
+            update_script(&UpdatePlan { system: true, flatpak: true, app_images: true, self_url: Some(url.into()), family: Family::Arch });
         assert_eq!(&names[names.len() - 2..], ["Orphan packages", "HowlStore"]);
         assert!(at(&with_self, "==> HowlStore") > at(&with_self, "==> Orphan packages"));
         let (_, names) =
             update_script(&UpdatePlan { flatpak: true, self_url: Some("https://evil.example/x'; rm -rf ~; '.tar.gz".into()), ..Default::default() });
         assert_eq!(names, ["Flatpak apps"]); // Any other address is ignored
         stubs.stub("tar", "echo \"tar $*\" >> \"$LOG\"; : > \"$3/PKGBUILD\"\n");
+        // No package was published for the release (curl fails with 22 on a 404): it is built here
+        stubs.stub("curl", "echo \"curl $*\" >> \"$LOG\"; case $4 in */releases/download/*) exit 22;; esac; exit 0\n");
         // Package files carry the .PKGINFO the helper's install-self reads
         stubs.stub("makepkg", "echo \"makepkg $*\" >> \"$LOG\"; d=$(mktemp -d); echo 'pkgname = howlstore' > \"$d/.PKGINFO\"; bsdtar -cf howlstore-9.9.9-1-x86_64.pkg.tar.zst -C \"$d\" .PKGINFO\n");
         let only_self = update_script(&UpdatePlan { self_url: Some(url.into()), ..Default::default() }).0;
@@ -433,12 +432,12 @@ mod tests {
         let (code, _, calls) = stubs.run(&only_self, &[], &[]);
         assert!(code == 0 && !calls.contains("makepkg") && calls.contains("/releases/download/v9.9.9/howlstore-x86_64.pkg.tar.zst"));
         assert!(calls.contains("pacman -U --noconfirm --ask 4 -- ") && calls.contains("/howlstore-x86_64.pkg.tar.zst\n"));
-        // A wrong checksum falls back to building
+        // A wrong checksum stops the update: no build, no install
         stubs.stub("curl", "echo \"curl $*\" >> \"$LOG\"; case $4 in *.sha256) echo '0000  howlstore-x86_64.pkg.tar.zst' > \"$3\";; *) echo built > \"$3\";; esac; [ -n \"$3\" ]\n");
-        stubs.stub("tar", "echo \"tar $*\" >> \"$LOG\"; : > \"$3/PKGBUILD\"\n");
-        let (code, _, calls) = stubs.run(&only_self, &[], &[]);
-        assert!(code == 0 && calls.contains("makepkg -sf --noconfirm"));
+        let (code, out, calls) = stubs.run(&only_self, &[], &[]);
+        assert!(code == 1 && out.contains("does not match its checksum") && !calls.contains("makepkg") && !calls.contains("pacman -U"));
         // A failed build installs nothing
+        stubs.stub("curl", "echo \"curl $*\" >> \"$LOG\"; case $4 in */releases/download/*) exit 22;; esac; exit 0\n");
         stubs.stub("makepkg", "echo \"makepkg $*\" >> \"$LOG\"; exit 1\n");
         let (code, _, calls) = stubs.run(&only_self, &[], &[]);
         assert!(code == 1 && !calls.contains("pacman -U"));

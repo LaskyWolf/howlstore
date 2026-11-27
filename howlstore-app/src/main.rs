@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str) -> UpdateEntry {
-        UpdateEntry { id: name.into(), name: name.into(), from: "1".into(), to: "2".into(), source: "Arch".into(), url: String::new() }
+        UpdateEntry { id: name.into(), name: name.into(), from: "1".into(), to: "2".into(), source: "Arch".into(), ..Default::default() }
     }
 
     #[test]

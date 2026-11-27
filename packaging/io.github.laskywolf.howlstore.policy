@@ -2,7 +2,7 @@
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
   "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!-- The password dialog of HowlStore's root helper: pkexec picks the action whose path and first argument match the call.
-     auth_admin_keep lets one password cover the steps that follow shortly after. -->
+     auth_admin_keep keeps the password for a few minutes, for the same action and the same calling process only. -->
 <policyconfig>
   <vendor>HowlStore</vendor>
   <vendor_url>https://github.com/LaskyWolf/howlstore</vendor_url>

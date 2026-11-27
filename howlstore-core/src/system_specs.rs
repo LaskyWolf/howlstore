@@ -87,7 +87,7 @@ pub fn system_update_text(entries: &[UpdateEntry], headlines: &[String], manager
         format!("• The system: syncs the package databases and upgrades anything new ({upgrade})")
     }];
     if aur > 0 {
-        lines.push(format!("• {}", plural(aur, "AUR package", "AUR packages")));
+        lines.push(format!("• {}: you review each recipe before it is built", plural(aur, "AUR package", "AUR packages")));
     }
     if flatpaks > 0 {
         lines.push(format!("• {}", plural(flatpaks, "Flatpak app", "Flatpak apps")));
@@ -112,9 +112,9 @@ pub fn system_update_text(entries: &[UpdateEntry], headlines: &[String], manager
     )
 }
 
-/// The AppImage arguments of the update script: "id<TAB>url<TAB>name" each.
+/// The AppImage arguments of the update script: "id<TAB>url<TAB>sha1<TAB>name" each.
 fn image_items(entries: &[&UpdateEntry]) -> Vec<String> {
-    entries.iter().map(|e| format!("{}\t{}\t{}", e.id, e.url, e.name)).collect()
+    entries.iter().map(|e| format!("{}\t{}\t{}\t{}", e.id, e.url, e.sha1, e.name)).collect()
 }
 
 fn script_job(lane: &str, title: &str, plan: &UpdatePlan, exe: &str, images: &[&UpdateEntry]) -> Value {
@@ -127,13 +127,12 @@ fn script_job(lane: &str, title: &str, plan: &UpdatePlan, exe: &str, images: &[&
 /// One run for everything: the system first (a full pacman -Syu), then the AUR, Flatpak, AppImages and the store itself.
 /// `aur`: include the AUR packages; `devel`: also rebuild development packages that have new commits. `exe`: the store's
 /// program, which imports the new AppImages.
-pub fn system_update_job(entries: &[UpdateEntry], aur: bool, devel: bool, exe: &str, distro: &Distro) -> Value {
+/// AUR updates are not part of it: each is reviewed first, then built in its own operation (howlstore-app's aur.rs).
+pub fn system_update_job(entries: &[UpdateEntry], exe: &str, distro: &Distro) -> Value {
     let images: Vec<&UpdateEntry> = entries.iter().filter(|e| e.source == "AppImage").collect();
     let plan = UpdatePlan {
         system: distro.manager != Manager::None,
         family: distro.family,
-        aur: (aur && entries.iter().any(|e| e.source == "AUR")) || devel,
-        devel,
         flatpak: entries.iter().any(|e| e.source == "Flatpak"),
         app_images: !images.is_empty(),
         self_url: entries.iter().find(|e| e.source == "HowlStore").map(|e| e.url.clone()),
@@ -240,7 +239,7 @@ mod tests {
     }
 
     fn entry(id: &str, source: &str, from: &str, to: &str, url: &str) -> UpdateEntry {
-        UpdateEntry { id: id.into(), name: id.into(), from: from.into(), to: to.into(), source: source.into(), url: url.into() }
+        UpdateEntry { id: id.into(), name: id.into(), from: from.into(), to: to.into(), source: source.into(), url: url.into(), ..Default::default() }
     }
 
     fn app(id: &str, name: &str, source: &str) -> InstalledApp {
@@ -290,7 +289,7 @@ mod tests {
     #[test]
     fn summary_counts_and_recent_important_news() {
         let text = system_update_text(&sample(), &[], Manager::Pacman);
-        assert!(text.contains("• 2 repository packages: a full system upgrade") && text.contains("• 1 AUR package\n") && text.contains("• 1 Flatpak app\n"));
+        assert!(text.contains("• 2 repository packages: a full system upgrade") && text.contains("• 1 AUR package: you review each recipe before it is built\n") && text.contains("• 1 Flatpak app\n"));
         assert!(text.contains("• HowlStore 9.9.9 from GitHub") && !text.contains("News since"));
         assert!(system_update_text(&[], &[], Manager::Pacman).contains("• The system: syncs the package databases"));
         let day = |d: u32| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
@@ -310,19 +309,15 @@ mod tests {
 
     #[test]
     fn system_update_runs_every_part_in_one_script() {
-        let job = system_update_job(&sample(), false, false, "/usr/bin/howlstore", &arch());
+        let job = system_update_job(&sample(), "/usr/bin/howlstore", &arch());
         assert_eq!((job["lane"].as_str().unwrap(), job["title"].as_str().unwrap(), job["program"].as_str().unwrap()), ("exclusive", "System Update", "bash"));
         assert_eq!(strings(&job["steps"]), ["System packages", "Cache and services", "Flatpak apps", "AppImages", "Orphan packages", "HowlStore"]);
         let args = strings(&job["args"]);
-        assert_eq!(&args[2..], ["howl-store-update", "/usr/bin/howlstore", "abc\thttps://x/Eden.AppImage\tabc"]);
+        assert_eq!(&args[2..], ["howl-store-update", "/usr/bin/howlstore", "abc\thttps://x/Eden.AppImage\t\tabc"]);
         // Every step's name is printed, so the progress can follow it; the root helper prints "Cache and services"
         for step in strings(&job["steps"]).into_iter().filter(|s| s != "Cache and services") {
             assert!(args[1].contains(&format!("==> {step}")), "{step}");
         }
-        assert!(strings(&system_update_job(&sample(), true, false, "w", &arch())["steps"]).contains(&"AUR packages".to_string()));
-        let devel_only = system_update_job(&[], false, true, "w", &arch());
-        assert_eq!(strings(&devel_only["steps"]), ["System packages", "Cache and services", "AUR packages", "Orphan packages"]);
-        assert!(strings(&devel_only["args"])[1].contains("--devel"));
     }
 
     #[test]

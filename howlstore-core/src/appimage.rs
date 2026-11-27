@@ -82,10 +82,10 @@ pub fn zsync_sha1(header: &[u8]) -> Option<String> {
 }
 
 /// The file a .zsync file says to download (its URL: line, relative to the .zsync address). Nightly builds change their
-/// file name, so the address cannot be guessed from the .zsync name. `None` when there is no line or it is not http(s).
+/// file name, so the address cannot be guessed from the .zsync name. `None` when there is no line or it is not https.
 pub fn zsync_download_url(header: &[u8], zsync_address: &str) -> Option<String> {
     let target = url::Url::parse(zsync_address).ok()?.join(&header_line(header, "URL")?).ok()?;
-    matches!(target.scheme(), "https" | "http").then(|| target.to_string())
+    (target.scheme() == "https").then(|| target.to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

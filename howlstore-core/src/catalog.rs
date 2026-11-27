@@ -262,14 +262,16 @@ pub fn parse_sync_packages(expac_output: &str, repo_order: &[&str]) -> Vec<RepoP
     best
 }
 
-/// The first gzip member of data; `None` when it is not complete gzip.
+/// The first gzip member of data; `None` when it is not complete gzip or unpacks to more than 1 GiB (the AUR's dump is
+/// about 100 MiB), so a crafted file cannot fill the memory.
 pub fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
+    const LIMIT: u64 = 1 << 30;
     if data.is_empty() {
         return None;
     }
     let mut out = Vec::new();
-    flate2::read::GzDecoder::new(data).read_to_end(&mut out).ok()?;
-    Some(out)
+    flate2::read::GzDecoder::new(data).take(LIMIT + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= LIMIT).then_some(out)
 }
 
 /// The AUR's packages-meta-v1 dump; `None` when it is not a JSON array.

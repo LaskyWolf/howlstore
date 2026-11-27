@@ -99,6 +99,7 @@ Rectangle {
                     Label {
                         visible: !row.entry.badge && !row.onlySources && text !== ""
                         text: row.entry.metadata ?? ""
+                        textFormat: Text.PlainText
                         font.pointSize: 10
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignRight

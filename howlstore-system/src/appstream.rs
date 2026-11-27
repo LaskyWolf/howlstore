@@ -85,7 +85,9 @@ impl Component {
     /// For catalogues without icon files (Debian's, by default): the largest https icon, else the theme icon name.
     pub fn fallback_icon(&self) -> Option<&str> {
         let remote = self.icons.iter().filter(|i| i.kind == "remote" && i.value.starts_with("https://")).max_by_key(|i| i.width);
-        remote.or_else(|| self.icons.iter().find(|i| i.kind == "stock")).map(|i| i.value.as_str())
+        // A stock icon is a theme name; a path or address there would make the window load a file or a page
+        let stock = self.icons.iter().find(|i| i.kind == "stock" && !i.value.contains('/') && !i.value.contains(':'));
+        remote.or(stock).map(|i| i.value.as_str())
     }
 
     /// Up to `limit` https screenshot addresses, each the image closest to 900 × 500.
@@ -151,7 +153,8 @@ impl Language {
 }
 
 fn attribute(element: &BytesStart, name: &[u8]) -> Option<String> {
-    element.attributes().flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.unescape_value().ok()).map(|v| v.into_owned())
+    // No duplicate-name check: it takes quadratic time on a tag with many attributes (RUSTSEC-2026-0194)
+    element.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.unescape_value().ok()).map(|v| v.into_owned())
 }
 
 /// A localised value: the best-scoring candidate wins, the first one on a tie.

@@ -32,6 +32,7 @@ static QPointer<QWindow> mainWindow;  // Message boxes stay on top of it when no
 bool message_box(int kind, const QString &title, const QString &text) {
     QMessageBox box(kind == 1 ? QMessageBox::Warning : kind == 2 ? QMessageBox::Question : QMessageBox::Information, title, text,
                     kind == 2 ? QMessageBox::Yes | QMessageBox::No : QMessageBox::Ok);
+    box.setTextFormat(Qt::PlainText);  // Names from files and catalogues are shown as written, never as markup
     box.winId();  // Creates the native window, so it can be tied to the window that asked
     if (QWindow *parent = QGuiApplication::focusWindow() ? QGuiApplication::focusWindow() : mainWindow.data()) box.windowHandle()->setTransientParent(parent);
     return box.exec() == (kind == 2 ? QMessageBox::Yes : QMessageBox::Ok);

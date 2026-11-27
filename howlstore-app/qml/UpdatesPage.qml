@@ -42,8 +42,10 @@ Item {
         onAccepted: (aur, devel) => {
             if (aurCount > 0 && hasParu) page.window.settings.setValue("updateAur", aur)
             if (hasParu) page.window.settings.setValue("updateDevel", devel)
-            const op = JSON.parse(page.updates.systemUpdateJob(aur, devel))
+            const op = JSON.parse(page.updates.systemUpdateJob())
             page.window.queueJob(op.lane, op)
+            // AUR updates are reviewed one by one meanwhile; their build waits in the queue until the system is updated
+            if (aur || devel) page.window.aurReview.startUpdates(JSON.stringify(aur ? page.rows.filter(r => r.source === "AUR").map(r => r.id) : []), devel)
         }
     }
 

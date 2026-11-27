@@ -776,13 +776,15 @@ fn open_request(apps: &[CatalogApp], ready: bool, text: &str) -> serde_json::Val
         if !ready {
             return json!({ "wait": true });
         }
-        // A .flatpak bundle is binary; only a .flatpakref names its app
-        let id = std::fs::read(path).ok().and_then(|bytes| howlstore_core::packages::flatpak_ref_id(&String::from_utf8_lossy(&bytes)));
+        // A .flatpak bundle is binary; only a .flatpakref names its app and the sources it trusts
+        let text = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+        let id = howlstore_core::packages::flatpak_ref_id(&text);
         if let Some(app) = id.and_then(|id| apps.iter().find(|a| a.component_id.eq_ignore_ascii_case(&id))) {
             return json!({ "key": app.key });
         }
         let name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        return json!({ "file": path, "name": name });
+        let value = |key| howlstore_core::packages::flatpak_ref_value(&text, key).unwrap_or_default();
+        return json!({ "file": path, "name": name, "source": value("Url"), "runtimeSource": value("RuntimeRepo") });
     }
     let mut wanted = text;
     if wanted.len() >= 10 && wanted[..10].eq_ignore_ascii_case("appstream:") {
@@ -847,7 +849,8 @@ mod tests {
         let file = dir.path().join("krita.flatpakref");
         std::fs::write(&file, "[Flatpak Ref]\nName=org.kde.krita.desktop\n").unwrap();
         assert_eq!(open_request(&apps, true, &format!("file://{}", file.display()))["key"], "org.kde.krita");
-        std::fs::write(&file, "[Flatpak Ref]\nName=org.other.App\n").unwrap();
-        assert_eq!(open_request(&apps, true, file.to_str().unwrap())["name"], "krita");
+        std::fs::write(&file, "[Flatpak Ref]\nName=org.other.App\nUrl=https://repo.example/\nRuntimeRepo=https://rt.example/x.flatpakrepo\n").unwrap();
+        let answer = open_request(&apps, true, file.to_str().unwrap());
+        assert_eq!((&answer["name"], &answer["source"], &answer["runtimeSource"]), (&json!("krita"), &json!("https://repo.example/"), &json!("https://rt.example/x.flatpakrepo")));
     }
 }

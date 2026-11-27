@@ -61,7 +61,7 @@ Window {
                 bottomPadding: 10
                 contentItem: ColumnLayout {
                     spacing: 5
-                    Label { text: row.modelData.title + " · " + window.stateText(row.modelData); font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
+                    Label { text: row.modelData.title + " · " + window.stateText(row.modelData); textFormat: Text.PlainText; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
                     Label { text: "Package operation"; Layout.fillWidth: true }
                     ProgressBar {
                         visible: row.modelData.state === "running"

@@ -5,7 +5,8 @@
 #
 #   install [--reinstall] NAME              a package from the repositories
 #   remove [--unused] NAME...               packages; --unused also removes the dependencies nothing else needs
-#   install-files [--needed] MAIN [DEP...]  built package files; DEPs first, marked as dependencies
+#   install-files [--needed] MAIN... [--deps DEP...]
+#                                           built package files; DEPs first, marked as dependencies
 #   install-self FILE                       a howlstore package file; it replaces the woofstore package if installed
 #   upgrade                                 the System Update: upgrade, clean the cache, list services to restart
 #   restart UNIT...                         system services
@@ -17,6 +18,20 @@ die() { echo "howlstore-root: $*" >&2; exit 2; }
 name_ok() { [[ ${#1} -le 200 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]]; }
 package_file_ok() { [[ $1 == /* && -f $1 && ! -L $1 && $1 =~ \.pkg\.tar(\.[a-z0-9]+)?$ ]]; }
 unit_ok() { [[ $1 =~ ^[A-Za-z0-9:_.@][A-Za-z0-9:_.@-]*\.service$ ]]; }
+# The files come from folders the user can write to. Each is copied into a folder only root can open, and the checks and
+# the install use the copy, so the file cannot change between them. Sets `copies`, in the order given.
+own_copies() {
+    work=$(mktemp -d) || die "cannot make a temporary folder"
+    trap 'rm -rf "$work"' EXIT
+    copies=()
+    local i=0 file
+    for file; do
+        [[ $file == /* && -f $file && ! -L $file ]] || die "not a file: $file"
+        mkdir "$work/$i" && cp -P -- "$file" "$work/$i/" || die "cannot copy $file"
+        copies+=("$work/$i/${file##*/}")
+        i=$((i + 1))
+    done
+}
 
 verb=${1:-}
 [ $# -gt 0 ] && shift
@@ -37,17 +52,25 @@ remove)
 install-files)
     needed=
     if [ "${1:-}" = --needed ]; then needed=--needed; shift; fi
-    [ $# -ge 1 ] || die "expected package files"
-    for file; do package_file_ok "$file" || die "not a package file: $file"; done
-    main=$1; shift
-    if [ $# -gt 0 ]; then pacman -U --noconfirm --asdeps --needed -- "$@" || exit; fi
-    exec pacman -U --noconfirm $needed -- "$main"
+    mains=0
+    while [ $# -gt $mains ] && [ "${@:mains+1:1}" != --deps ]; do mains=$((mains + 1)); done
+    files=("${@:1:mains}" "${@:mains+2}")  # Without the --deps marker
+    [ $mains -ge 1 ] || die "expected package files"
+    for file in "${files[@]}"; do package_file_ok "$file" || die "not a package file: $file"; done
+    own_copies "${files[@]}"
+    for file in "${copies[@]}"; do package_file_ok "$file" || die "not a package file: $file"; done
+    if [ ${#copies[@]} -gt $mains ]; then pacman -U --noconfirm --asdeps --needed -- "${copies[@]:mains}" || exit; fi
+    # An installed package keeps its install reason; a new one is marked as installed on purpose
+    pacman -U --noconfirm $needed -- "${copies[@]:0:mains}"
     ;;
 install-self)
     [ $# -eq 1 ] && package_file_ok "$1" || die "expected one package file"
-    [ "$(bsdtar -xOf "$1" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p')" = howlstore ] || die "not a howlstore package: $1"
+    own_copies "$1"
+    file=${copies[0]}
+    package_file_ok "$file" || die "not a package file: $1"
+    [ "$(bsdtar -xOf "$file" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p')" = howlstore ] || die "not a howlstore package: $1"
     # --ask 4 answers yes to "remove the conflicting woofstore?", so the swap is one transaction
-    exec pacman -U --noconfirm --ask 4 -- "$1"
+    pacman -U --noconfirm --ask 4 -- "$file"
     ;;
 upgrade)
     [ $# -eq 0 ] || die "upgrade takes no arguments"
@@ -73,8 +96,11 @@ restart)
     ;;
 flatpak-files)
     [ $# -ge 1 ] || die "expected Flatpak files"
-    for file; do [[ $file == /* && -f $file && ! -L $file && $file =~ \.flatpak(ref)?$ ]] || die "not a Flatpak file: $file"; done
-    for file; do
+    flatpak_ok() { [[ $1 == /* && -f $1 && ! -L $1 && $1 =~ \.flatpak(ref)?$ ]]; }
+    for file; do flatpak_ok "$file" || die "not a Flatpak file: $file"; done
+    own_copies "$@"
+    for file in "${copies[@]}"; do flatpak_ok "$file" || die "not a Flatpak file: $file"; done
+    for file in "${copies[@]}"; do
         if [[ $file == *.flatpakref ]]; then flatpak install --system -y --noninteractive --from "$file" || exit
         else flatpak install --system -y --noninteractive --bundle "$file" || exit; fi
     done

@@ -10,10 +10,11 @@ use std::time::{Duration, SystemTime};
 const USER_AGENT: &str = "HowlStore";
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).user_agent(USER_AGENT).redirects(5).build()
+    ureq::AgentBuilder::new().timeout(timeout).user_agent(USER_AGENT).redirects(5).https_only(true).build()
 }
 
-/// The body of `url` (at most `first_bytes` of it when that is not 0), or the reason it could not be read.
+/// The body of `url` (at most `first_bytes` of it when that is not 0, and 32 MiB otherwise: feeds and GitHub answers are
+/// far smaller), or the reason it could not be read.
 pub fn get(url: &str, first_bytes: u64) -> Result<Vec<u8>, String> {
     let response = agent(Duration::from_secs(20))
         .get(url)
@@ -22,7 +23,7 @@ pub fn get(url: &str, first_bytes: u64) -> Result<Vec<u8>, String> {
         .map_err(|e| why_not(&e))?;
     let mut body = Vec::new();
     let reader = response.into_reader();
-    let result = if first_bytes > 0 { reader.take(first_bytes).read_to_end(&mut body) } else { reader.take(256 << 20).read_to_end(&mut body) };
+    let result = if first_bytes > 0 { reader.take(first_bytes).read_to_end(&mut body) } else { reader.take(32 << 20).read_to_end(&mut body) };
     result.map_err(|e| e.to_string())?;
     Ok(body)
 }

@@ -185,7 +185,11 @@ ApplicationWindow {
         pendingRequest = ""
         if (answer.key) openDetails(answer.key)
         else if (answer.search) { selectPage(0); explorePage.showSearch(answer.search) }
-        else if (answer.file && dialogs.question("Install " + answer.name, answer.name + " is not in the catalogue. Install it from this file with Flatpak?\n\n" + answer.file)) {
+        else if (answer.file && dialogs.question("Install " + answer.name, answer.name + " is not in the catalogue. Install it from this file with Flatpak, for every user?\n\n"
+                + "File: " + answer.file
+                + (answer.source ? "\nApp source: " + answer.source : "")
+                + (answer.runtimeSource ? "\nRuntime source: " + answer.runtimeSource : "")
+                + (answer.source ? "\n\nOnly continue if you trust these sources: they are added to the system and its updates come from them." : ""))) {
             // Installing a file needs an administrator, so one pkexec session installs it
             queueJob("flatpak", {
                 title: "Install " + answer.name,

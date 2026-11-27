@@ -50,7 +50,7 @@ pub mod qobject {
         fn system_update_text(self: &Updates, last_update: &QString) -> QString;
 
         #[qinvokable]
-        fn system_update_job(self: &Updates, aur: bool, devel: bool) -> QString;
+        fn system_update_job(self: &Updates) -> QString;
 
         /// The update of one Flatpak, AppImage or the store; empty when it only updates with System Update.
         #[qinvokable]
@@ -313,8 +313,8 @@ impl qobject::Updates {
         QString::from(&specs::system_update_text(&self.rust().found, &headlines, howlstore_system::system::current().manager))
     }
 
-    fn system_update_job(&self, aur: bool, devel: bool) -> QString {
-        text(&specs::system_update_job(&self.rust().found, aur, devel, &store_program(), howlstore_system::system::current()))
+    fn system_update_job(&self) -> QString {
+        text(&specs::system_update_job(&self.rust().found, &store_program(), howlstore_system::system::current()))
     }
 
     fn update_one_job(&self, id: &QString, source: &QString) -> QString {
@@ -375,6 +375,7 @@ impl qobject::Updates {
             to: to.into(),
             source: source.into(),
             url: url.into(),
+            ..Default::default()
         };
         let mut found = Vec::new();
         if state == "available" || state == "apps" {
