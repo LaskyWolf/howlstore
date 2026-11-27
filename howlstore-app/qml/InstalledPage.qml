@@ -42,7 +42,7 @@ Item {
 
     // What a row's Reinstall shows while its operation waits or runs
     readonly property var operations: ({
-        job: name => page.window.activity.find(a => (a.state === "running" || a.state === "waiting") && (a.title === "Reinstall " + name || a.title === "Remove " + name)),
+        job: name => page.window.activity.find(a => ["running", "waiting", "password"].includes(a.state) && (a.title === "Reinstall " + name || a.title === "Remove " + name)),
         busy: entry => page.operations.job(entry.name) !== undefined,
         label: entry => { const job = page.operations.job(entry.name); return job && job.title.startsWith("Remove") ? "Removing…" : "Reinstalling…" }
     })

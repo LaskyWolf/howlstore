@@ -84,6 +84,15 @@ The store reads `/etc/os-release` when it starts and picks the tools of that sys
 
 Run the store as your normal user. Steps that need root run through one small helper, `/usr/lib/howlstore/howlstore-root`, started with `pkexec`. It accepts only its own requests (install, install files, install Flatpak files, remove, upgrade, restart services) and checks every package name, file and service. Package and Flatpak files are copied into a folder only root can open, then checked and installed from there, so they cannot change in between. Its polkit actions give the password dialog HowlStore's message, for example "HowlStore needs your password to install software." The chroot tools ask through `sudo`, with a KDialog or Zenity prompt.
 
+**One password for 10 minutes** (installed store on Arch): an operation that needs root waits in its window, behind a fence on the progress rail, and HowlStore asks for the password there itself:
+
+- The store registers its own polkit agent for its own process only. Other programs keep KDE's password window. If the agent cannot register, KDE's window asks instead.
+- The question shows what polkit unlocks: the action's description and id (`io.github.laskywolf.howlstore.unlock`) and the account whose password it wants. It follows every step PAM asks for: a password, a code, a fingerprint or face prompt, several in a row. "Not now" cancels the operation.
+- The right password starts `howlstore-root serve` (`/usr/lib/howlstore/howlstore-keeper`), which stays for 10 minutes. During that time the store's operations reach the root helper through a socket in `/run/howlstore` without asking again. The sidebar shows the pup with a key, the time left and a Lock button.
+- The keeper runs only the root helper's own verbs, with the same checks. It answers only a process of the same user that runs `/usr/bin/howl-store` and was started by that store through processes of that user only (checked with `SO_PEERCRED` and `/proc`). An AUR build's PKGBUILD runs under `sudo`, so it cannot use the unlock.
+- It closes after 10 minutes, on Lock, or as soon as the store quits. A step after that asks with `pkexec` as before. An AUR build that outlasts the 10 minutes asks again to install, and its chroot steps still ask through `sudo`.
+- Limits: the typed password passes through Qt and polkit's agent library, which keep copies HowlStore cannot wipe. Another program of the same user can still inspect the store's memory where the system allows it. Fedora and Debian use PackageKit, whose questions come from KDE's window.
+
 ## Installing and removing
 
 Install, Reinstall and Remove run the real package manager in the background, one operation at a time, with a progress window (steps, one status line, "Show details" for the raw output).
@@ -108,15 +117,15 @@ The code is a Cargo workspace:
 - `howlstore-core`: logic that needs no user interface and touches no network: job runner and lane queue, AppImage update information and import, update and AUR build scripts, catalogue model and merging, launchers, news feeds, build-file review, leftovers.
 - `howlstore-system`: access to the system and the network: commands with a time limit, HTTP with a disk cache, the catalogue, installed apps, news, rankings, AUR services, update checks, and the activity of package operations.
 - `howlstore-app`: the window, built with [cxx-qt](https://github.com/KDAB/cxx-qt) and QML in the Plasma style (qqc2-desktop-style).
-- `packaging`: the root helper and its polkit actions, `install-files.sh` (the file layout every package shares) and `build-package.sh` (the `.rpm` and `.deb`; `.github/workflows/release.yml` runs it for each release).
+- `packaging`: the root helper, its polkit actions, `install-files.sh` (the file layout every package shares) and `build-package.sh` (the `.rpm` and `.deb`; `.github/workflows/release.yml` runs it for each release).
 
 Install the dependencies, then build, test and run:
 
 ```bash
-sudo pacman -S --needed rust qt6-base qt6-declarative qt6-imageformats qqc2-desktop-style breeze-icons archlinux-appstream-data expac pacman-contrib polkit git flatpak
+sudo pacman -S --needed rust qt6-base qt6-declarative qt6-imageformats qqc2-desktop-style breeze-icons archlinux-appstream-data expac pacman-contrib polkit polkit-qt6 git flatpak
 ```
 
-On Fedora: `sudo dnf install cargo gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtimageformats kf6-qqc2-desktop-style PackageKit appstream-data`. On Debian 13: `sudo apt install qt6-base-dev qt6-declarative-dev qt6-image-formats-plugins qml6-module-org-kde-desktop packagekit-tools appstream`, and Rust from [rustup](https://rustup.rs) (Debian's is too old for the dependencies).
+On Fedora: `sudo dnf install cargo gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel polkit-qt6-1-devel qt6-qtimageformats kf6-qqc2-desktop-style PackageKit appstream-data`. On Debian 13: `sudo apt install qt6-base-dev qt6-declarative-dev libpolkit-qt6-1-dev pkg-config qt6-image-formats-plugins qml6-module-org-kde-desktop packagekit-tools appstream`, and Rust from [rustup](https://rustup.rs) (Debian's is too old for the dependencies).
 
 ```bash
 cargo test
@@ -126,7 +135,7 @@ cargo test
 cargo run --release -p howlstore-app
 ```
 
-QML files are compiled into the program, so run `cargo run` again after editing them. The tests run the generated scripts and the root helper with stand-ins for pkexec, pacman, flatpak, systemctl and curl, so they change nothing on the system. A debug build that is not installed runs the root helper from `packaging/`, and Plasma shows the generic pkexec password dialog instead of HowlStore's; a release build only uses the installed one.
+QML files are compiled into the program, so run `cargo run` again after editing them. The tests run the generated scripts and the root helper with stand-ins for pkexec, pacman, flatpak, systemctl and curl, so they change nothing on the system. A debug build that is not installed runs the root helper from `packaging/`, and Plasma shows the generic pkexec password dialog instead of HowlStore's; a release build only uses the installed one. The 10-minute unlock works only for the installed store and keeper; a build from the source tree asks at each step.
 
 If no Flatpak catalogue is available, configure a remote and restart the store:
 
@@ -143,7 +152,7 @@ Catalogue data:
 
 Checks without a person:
 
-- `HOWLSTORE_QUIT_AFTER_MS=3000 HOWLSTORE_SCREENSHOT=/tmp/shot.png` makes the window save a picture of itself and quit. `HOWLSTORE_PREVIEW` picks a page and its states, for example `installed,expanded` (see `howlstore-app/qml/Main.qml`).
+- `HOWLSTORE_QUIT_AFTER_MS=3000 HOWLSTORE_SCREENSHOT=/tmp/shot.png` makes the window save a picture of itself and quit. `HOWLSTORE_PREVIEW` picks a page and its states, for example `installed,expanded` (see `howlstore-app/qml/Main.qml`). `password` also runs `pkexec /usr/bin/true` from the store, so its own password question shows; the check quits before anything runs.
 - `HOWLSTORE_SCRIPT=steps.txt` (with `HOWLSTORE_QUIT_AFTER_MS` as the start delay) plays input into the window, one step per line: `wait MS`, `move X Y`, `click X Y`, `wheel X Y NOTCHES`, `touchpad X Y DX DY` (a trackpad step in pixels; `touchpad X Y 0 0` lifts the fingers), `type TEXT`, `key Return|Escape|Down|Up|Tab|Backspace`, `shot PATH`, `eval JS` (prints the result).
 - Add `QT_FORCE_STDERR_LOGGING=1` to see QML warnings: without a terminal Qt writes them to the system journal. Keyboard steps need an active window; run the store inside `kwin_wayland --virtual --exit-with-session <script>` to get one.
 

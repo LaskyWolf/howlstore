@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod distro;
 pub mod install_specs;
 pub mod jobs;
+pub mod keeper;
 pub mod launchers;
 pub mod leftovers;
 pub mod merge;

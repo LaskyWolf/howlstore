@@ -21,6 +21,7 @@ Software store and system updater for CachyOS and Arch.
   --updates                     open on the Updates page
   --check-updates               check for updates without opening a window, print how many there are and show a notification
   --tray                        stay in the system tray and check for updates every 6 hours (started at login)
+  --root-client HELPER VERB...  run one root helper step through the unlocked helper, else through pkexec (used by jobs)
   -h, --help                    show this help";
 
 /// The helper run of an AppImage install: copies each file and prints the step lines the install window follows.
@@ -42,6 +43,20 @@ fn import(files: &[String], replaces: Option<&str>) -> i32 {
         }
     }
     i32::from(failures > 0)
+}
+
+/// The `pkexec` of the store's jobs: while the store is unlocked, its root helper runs the step without a password.
+/// Anything else, or a helper that does not serve this caller, goes to the real pkexec unchanged.
+fn root_client(args: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+    if args.len() > 1 && args[0] == howlstore_core::jobs::root_helper() {
+        if let Some(code) = howlstore_system::keeper::request(&args[1..]) {
+            return code;
+        }
+    }
+    let error = std::process::Command::new("/usr/bin/pkexec").args(args).exec();
+    eprintln!("howl-store: cannot start pkexec: {error}");
+    127
 }
 
 /// This executable; after an upgrade replaced it, the path of the new file.
@@ -104,8 +119,11 @@ fn main() {
         eprintln!("Run HowlStore as your normal user. Package managers request elevation when needed.");
         std::process::exit(1);
     }
-    howlstore_system::paths::move_from_woofstore();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--root-client") {
+        std::process::exit(root_client(&args[1..]));
+    }
+    howlstore_system::paths::move_from_woofstore();
     let (mut files, mut replaces, mut link) = (Vec::new(), None, String::new());
     let mut i = 0;
     while i < args.len() {

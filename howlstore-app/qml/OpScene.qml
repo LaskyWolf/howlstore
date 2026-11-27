@@ -6,6 +6,8 @@ import QtQuick.Layouts
 // Install: the pup walks and leaves paw prints, things drop into the bag, the app climbs out when it is done and the pup barks.
 // Remove: before it starts the person holds the box until it fills (or presses Enter); then the pup slides on its belly,
 // things pop out of the bag, the app drops back in, and the pup bounces with hearts when it is done.
+// Gated (the operation waits for the password): a fence with a padlock stands in front of the pup, which looks away while
+// the password is typed; the fence drops when the password is right.
 ColumnLayout {
     id: scene
     property bool removing: false
@@ -18,6 +20,9 @@ ColumnLayout {
     property string heading
     property string subheading
     property string hint
+    property bool gated: false
+    property bool shy: false
+    property bool keyed: false        // The store is unlocked: the pup wears a key
     signal confirmed()
 
     spacing: 12
@@ -37,7 +42,7 @@ ColumnLayout {
     Component.onCompleted: { bag.fill(filled); bag.app = removing }
 
     property bool holding: false
-    readonly property string pose: ok ? (removing ? "happy" : barkTimer.running ? "bark" : "wag")
+    readonly property string pose: gated ? (shy ? "shy" : "idle") : ok ? (removing ? "happy" : barkTimer.running ? "bark" : "wag")
         : failed ? "sad" : removing ? (confirming ? (holding ? "crouch" : "idle") : "slide") : "walk"
     Timer { id: barkTimer; interval: 1700 }
 
@@ -204,8 +209,33 @@ ColumnLayout {
             }
         }
 
+        // The fence the password opens
+        Item {
+            id: fence
+            property real open: scene.gated ? 0 : 1
+            Behavior on open { NumberAnimation { duration: 450; easing.type: Easing.InCubic } }
+            x: scene.pupX + pup.width - 2
+            y: track.height - 8 - height + 4
+            width: 26
+            height: 34
+            opacity: 1 - open
+            visible: opacity > 0
+            transform: [
+                Scale { origin.y: fence.height; yScale: 1 - 0.85 * fence.open },
+                Translate { y: 12 * fence.open }
+            ]
+            Draw { id: fenceDraw }
+            Blob {
+                d: fenceDraw.rect(2, 2, 5, 32, 2) + fenceDraw.rect(19, 2, 5, 32, 2) + fenceDraw.rect(0, 9, 26, 4, 2) + fenceDraw.rect(0, 22, 26, 4, 2)
+                fill: Qt.alpha(palette.windowText, 0.42)
+            }
+            Rectangle { x: 3; y: 8; width: 20; height: 20; radius: 10; color: palette.window; opacity: 0.85 }
+            Lucide { x: 4; y: 9; width: 18; height: 18; weight: 2.4; name: "lock"; color: palette.window.hslLightness > 0.5 ? "#9a6f00" : "#f5c542" }
+        }
+
         Pup {
             id: pup
+            keyed: scene.keyed
             x: scene.pupX
             y: track.height - 17 - height
             width: 86

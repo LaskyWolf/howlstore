@@ -96,11 +96,15 @@ Window {
                 progress: jobState.progress
                 ok: jobState.ok
                 failed: jobState.failed
+                gated: jobState.password
+                shy: gate.shy
+                keyed: (window.store?.unlockedUntil ?? 0) > 0
                 heading: window.confirming ? "Remove " + window.appName + "?"
                     : jobState.ok ? window.appName + " removed" : jobState.failed ? window.appName + " is still installed" : "Removing " + window.appName
                 subheading: window.confirming ? "" : jobState.failed ? "It did not finish. Open the details to see why."
                     : jobState.ok ? "Removed from this computer" : jobState.line
                 hint: window.confirming ? "Or focus the box and press Enter"
+                    : jobState.password ? (gate.asking ? "Waiting at the fence for your password" : "Asking for your password…")
                     : jobState.ok ? "Settings and data stay unless you ticked them"
                     : jobState.failed ? "Stopped at " + jobState.steps[jobState.step]
                     : jobState.line === "" ? "Starting…" : Math.round(jobState.progress * 100) + "%"
@@ -148,6 +152,11 @@ Window {
             }
         }
 
+        GatePrompt {
+            id: gate
+            visible: jobState.password && asking
+            Layout.fillWidth: true
+        }
         RowLayout {
             ToolButton {
                 id: details

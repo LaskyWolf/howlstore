@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,17 +152,18 @@ pub fn launch_job(dir: &Path, spec: &JobSpec) -> Result<(), String> {
     let temporary = dir.join("job.json.tmp");
     fs::write(&temporary, meta).and_then(|_| fs::rename(&temporary, dir.join("job.json"))).map_err(|_| format!("Cannot write in {}", dir.display()))?;
     let mut runner = Command::new("setsid");
-    runner.arg("-f").args(["bash", "-c", runner_script(), "howl-store-job"]).arg(dir).arg(&spec.program).args(&spec.args);
+    runner.args(["bash", "-c", runner_script(), "howl-store-job"]).arg(dir).arg(&spec.program).args(&spec.args);
     runner.env("HOWLSTORE_ROOT", root_helper()).envs(spec.env.iter().map(|(k, v)| (k, v)));
+    runner.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(cwd) = &spec.cwd {
         runner.current_dir(cwd);
     }
-    // setsid -f forks the runner into its own session and exits at once, so waiting here does not wait for the job.
-    match runner.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => {
-            clear_job(dir);
-            Err(format!("setsid ended with {status}"))
+    // The runner gets its own session but stays a child of the store: the unlocked root helper serves only the
+    // store's descendants. If the store quits first, the runner carries on under init.
+    match runner.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+            Ok(())
         }
         Err(e) => {
             clear_job(dir);
@@ -342,6 +343,7 @@ mod tests {
             vec!["install-files", link],
             vec!["install-files", "/etc/passwd"],
             vec!["upgrade", "--overwrite=*"],
+            vec!["serve", "--anything"],
             vec!["restart", "sshd"],
             vec!["restart", "a.service;id"],
             vec!["flatpak-files", package],

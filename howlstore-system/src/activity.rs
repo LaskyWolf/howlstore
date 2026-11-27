@@ -9,6 +9,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Waiting,
+    /// Its lane is free, but it needs root and waits for the store to be unlocked (see [`Activity::use_keeper`])
+    Password,
     Running,
     /// Exit code; -1 when the job vanished or could not start.
     Ended(i32),
@@ -53,12 +55,24 @@ pub struct Activity {
     queue: Queue<JobSpec>,
     records: Vec<Record>,
     watchers: HashMap<Lane, (u64, JobWatcher)>,
+    /// Folder of the `pkexec` stand-in that asks the unlocked root helper first; None when it is not in use
+    shim: Option<PathBuf>,
+    unlocked: bool,
+    held: Vec<(u64, Lane, JobSpec)>,
 }
 
 impl Activity {
     /// Picks up jobs an earlier run of the store started: running ones are watched again, ended ones are reported.
     pub fn new(data: impl Into<PathBuf>) -> Self {
-        let mut activity = Self { data: data.into(), queue: Queue::default(), records: Vec::new(), watchers: HashMap::new() };
+        let mut activity = Self {
+            data: data.into(),
+            queue: Queue::default(),
+            records: Vec::new(),
+            watchers: HashMap::new(),
+            shim: None,
+            unlocked: false,
+            held: Vec::new(),
+        };
         for lane in Lane::ALL {
             let dir = activity.dir(lane);
             let info = read_job(&dir);
@@ -99,6 +113,45 @@ impl Activity {
         !self.queue.is_idle()
     }
 
+    /// From now on jobs that need root wait for [`Activity::set_unlocked`], and their `pkexec` runs `store_exe
+    /// --root-client`, which asks the unlocked root helper before pkexec.
+    pub fn use_keeper(&mut self, store_exe: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.data.join("bin");
+        std::fs::create_dir_all(&dir)?;
+        let quoted = store_exe.to_string_lossy().replace('\'', "'\\''");
+        std::fs::write(dir.join("pkexec"), format!("#!/bin/sh\nexec '{quoted}' --root-client \"$@\"\n"))?;
+        std::fs::set_permissions(dir.join("pkexec"), std::fs::Permissions::from_mode(0o700))?;
+        self.shim = Some(dir);
+        Ok(())
+    }
+
+    /// True while a job waits for the password.
+    pub fn needs_password(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Unlocked, the jobs that wait for the password start, and the next ones start at once.
+    pub fn set_unlocked(&mut self, unlocked: bool) {
+        self.unlocked = unlocked;
+        if unlocked {
+            self.release(true);
+        }
+    }
+
+    /// Ends the wait for the password: the waiting jobs start (each root step then asks with pkexec) or are cancelled.
+    pub fn release(&mut self, launch: bool) {
+        for (id, lane, spec) in std::mem::take(&mut self.held) {
+            if launch {
+                self.launch(id, lane, &spec);
+            } else {
+                self.set_status(id, Status::Cancelled);
+                self.queue.finish(lane);
+            }
+        }
+        self.pump();
+    }
+
     /// Queues the job and starts it at once when its lane is free. Refused when the program is missing or an operation with
     /// the same title is already waiting or running.
     pub fn push(&mut self, lane: Lane, mut spec: JobSpec) -> Result<u64, String> {
@@ -107,7 +160,7 @@ impl Activity {
         if !found {
             return Err(format!("Install {program} and try again."));
         }
-        if self.records.iter().any(|r| r.title == spec.title && matches!(r.status, Status::Waiting | Status::Running)) {
+        if self.records.iter().any(|r| r.title == spec.title && matches!(r.status, Status::Waiting | Status::Password | Status::Running)) {
             return Err(format!("{} is already running or waiting", spec.title));
         }
         if spec.steps.is_empty() {
@@ -123,6 +176,10 @@ impl Activity {
             spec.env.push(("SUDO_ASKPASS".into(), askpass.to_string_lossy().into_owned()));
         }
         spec.env.push(("LC_ALL".into(), "C.UTF-8".into()));
+        if let Some(shim) = &self.shim {
+            let path = std::env::var("PATH").unwrap_or_default();
+            spec.env.push(("PATH".into(), format!("{}:{path}", shim.display())));
+        }
         let record =
             Record { id: 0, title: spec.title.clone(), lane, steps: spec.steps.clone(), status: Status::Waiting, log: String::new(), markers: Vec::new() };
         let id = self.queue.push(lane, spec);
@@ -140,6 +197,13 @@ impl Activity {
 
     /// Takes a waiting job out of the queue. False once it has started.
     pub fn cancel(&mut self, id: u64) -> bool {
+        if let Some(at) = self.held.iter().position(|(held, ..)| *held == id) {
+            let (_, lane, _) = self.held.remove(at);
+            self.set_status(id, Status::Cancelled);
+            self.queue.finish(lane);
+            self.pump();
+            return true;
+        }
         let cancelled = self.queue.cancel(id);
         if cancelled {
             self.set_status(id, Status::Cancelled);
@@ -150,7 +214,7 @@ impl Activity {
 
     /// Forgets ended and cancelled jobs.
     pub fn clear_ended(&mut self) {
-        self.records.retain(|r| matches!(r.status, Status::Waiting | Status::Running));
+        self.records.retain(|r| matches!(r.status, Status::Waiting | Status::Password | Status::Running));
     }
 
     /// Reads new output and notices ended jobs. Returns the ids of jobs that ended in this tick.
@@ -194,23 +258,37 @@ impl Activity {
                 return;
             }
             for job in started {
-                let dir = self.dir(job.lane);
-                match launch_job(&dir, &job.job) {
-                    Ok(()) => {
-                        self.set_status(job.id, Status::Running);
-                        self.watchers.insert(job.lane, (job.id, JobWatcher::new(&dir)));
-                    }
-                    Err(error) => {
-                        if let Some(record) = self.records.iter_mut().find(|r| r.id == job.id) {
-                            record.log = error;
-                            record.status = Status::Ended(-1);
-                        }
-                        self.queue.finish(job.lane); // Free the lane and let the loop start the next one
-                    }
+                if self.shim.is_some() && !self.unlocked && needs_root(&job.job) {
+                    self.set_status(job.id, Status::Password);
+                    self.held.push((job.id, job.lane, job.job));
+                } else {
+                    self.launch(job.id, job.lane, &job.job);
                 }
             }
         }
     }
+
+    fn launch(&mut self, id: u64, lane: Lane, spec: &JobSpec) {
+        let dir = self.dir(lane);
+        match launch_job(&dir, spec) {
+            Ok(()) => {
+                self.set_status(id, Status::Running);
+                self.watchers.insert(lane, (id, JobWatcher::new(&dir)));
+            }
+            Err(error) => {
+                if let Some(record) = self.records.iter_mut().find(|r| r.id == id) {
+                    record.log = error;
+                    record.status = Status::Ended(-1);
+                }
+                self.queue.finish(lane); // Free the lane; pump starts the next one
+            }
+        }
+    }
+}
+
+/// True when the job reaches the root helper: it runs pkexec, or a script that calls `pkexec "$HOWLSTORE_ROOT"`.
+fn needs_root(spec: &JobSpec) -> bool {
+    spec.program.file_name().is_some_and(|name| name == "pkexec") || spec.args.iter().any(|a| a.contains("HOWLSTORE_ROOT"))
 }
 
 fn write_askpass(path: &std::path::Path) -> std::io::Result<()> {
@@ -303,5 +381,45 @@ mod tests {
         run_until_idle(&mut second);
         assert_eq!(second.records()[0].status, Status::Ended(0));
         assert!(second.records()[0].log.contains("finished"));
+    }
+
+    #[test]
+    fn root_jobs_wait_for_the_unlock() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let fake = data.path().join("pkexec"); // Named like pkexec: a job that needs root
+        std::fs::write(&fake, "#!/bin/sh\necho \"root $*\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = |title: &str| JobSpec { title: title.into(), program: fake.clone(), args: vec!["install".into()], ..Default::default() };
+        let mut activity = Activity::new(data.path().join("store"));
+        activity.use_keeper(std::path::Path::new("/usr/bin/howl-store")).unwrap();
+        let shim = std::fs::read_to_string(data.path().join("store/bin/pkexec")).unwrap();
+        assert_eq!(shim, "#!/bin/sh\nexec '/usr/bin/howl-store' --root-client \"$@\"\n");
+        let held = activity.push(Lane::Pacman, root("Install a")).unwrap();
+        let plain = activity.push(Lane::Flatpak, sh("Install b", "echo $PATH")).unwrap();
+        let status = |a: &Activity, id| a.record(id).unwrap().status;
+        assert_eq!((status(&activity, held), status(&activity, plain)), (Status::Password, Status::Running));
+        assert!(activity.needs_password());
+        let start = Instant::now(); // A held job keeps the store busy, so wait for the plain one only
+        while status(&activity, plain) == Status::Running && start.elapsed() < Duration::from_secs(20) {
+            activity.tick();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(activity.record(plain).unwrap().log.starts_with(&format!("{}:", data.path().join("store/bin").display())));
+        activity.set_unlocked(true);
+        assert!(!activity.needs_password());
+        run_until_idle(&mut activity);
+        assert_eq!(status(&activity, held), Status::Ended(0));
+        assert_eq!(activity.record(held).unwrap().log, "root install\n");
+        // Locked again: a cancelled password cancels the job and frees its lane
+        activity.set_unlocked(false);
+        let refused = activity.push(Lane::Pacman, root("Install c")).unwrap();
+        let next = activity.push(Lane::Pacman, root("Install d")).unwrap();
+        assert_eq!((status(&activity, refused), status(&activity, next)), (Status::Password, Status::Waiting));
+        assert!(activity.cancel(refused));
+        assert_eq!((status(&activity, refused), status(&activity, next)), (Status::Cancelled, Status::Password));
+        activity.release(false);
+        assert_eq!(status(&activity, next), Status::Cancelled);
+        assert!(!activity.busy());
     }
 }

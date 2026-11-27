@@ -11,6 +11,8 @@
 #   upgrade                                 the System Update: upgrade, clean the cache, list services to restart
 #   restart UNIT...                         system services
 #   flatpak-files FILE...                   .flatpakref and .flatpak files, for every user
+#   serve                                   unlock the store for 10 minutes: howlstore-keeper runs the verbs above for
+#                                           the store's own jobs without asking again (see howlstore-system/src/keeper.rs)
 set -u
 
 die() { echo "howlstore-root: $*" >&2; exit 2; }
@@ -104,6 +106,10 @@ flatpak-files)
         if [[ $file == *.flatpakref ]]; then flatpak install --system -y --noninteractive --from "$file" || exit
         else flatpak install --system -y --noninteractive --bundle "$file" || exit; fi
     done
+    ;;
+serve)
+    [ $# -eq 0 ] || die "serve takes no arguments"
+    exec /usr/lib/howlstore/howlstore-keeper
     ;;
 *)
     die "unknown request: $verb"

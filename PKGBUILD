@@ -9,7 +9,7 @@ pkgdesc="Software store and system updater for CachyOS and Arch: Flathub, pacman
 arch=(x86_64)
 url="https://github.com/LaskyWolf/howlstore"
 license=(GPL-3.0-or-later)
-depends=(qt6-base qt6-declarative qt6-imageformats qqc2-desktop-style libnotify polkit pacman-contrib expac git diffutils breeze-icons archlinux-appstream-data)
+depends=(qt6-base qt6-declarative qt6-imageformats qqc2-desktop-style libnotify polkit polkit-qt6 pacman-contrib expac git diffutils breeze-icons archlinux-appstream-data)
 makedepends=(cargo)
 optdepends=(
   'flatpak: Flathub apps and their updates'
@@ -22,7 +22,7 @@ options=(!lto !debug)
 build() {
   cd "$startdir"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --locked -p howlstore-app
+  cargo build --release --locked -p howlstore-app -p howlstore-system
 }
 
 _files() {

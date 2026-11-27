@@ -65,6 +65,9 @@ Window {
                 progress: jobState.progress
                 ok: jobState.ok
                 failed: jobState.failed
+                gated: jobState.password
+                shy: gate.shy
+                keyed: (window.store?.unlockedUntil ?? 0) > 0
                 heading: window.kind === "remove"
                     ? (jobState.ok ? window.name + " removed" : jobState.failed ? window.name + " is still installed" : "Removing " + window.name)
                     : window.verb !== ""
@@ -75,10 +78,17 @@ Window {
                     : jobState.ok ? (window.kind === "remove" ? "Removed from this computer"
                                   : window.verb !== "" ? (window.meta.key ? "Find it in the app menu, or open it now" : "Find it in the app menu") : "")
                     : jobState.line
-                hint: jobState.ok ? (window.kind === "remove" ? "Settings and data stay unless you ticked them" : "All " + jobState.steps.length + " steps done")
+                hint: jobState.password ? (gate.asking ? "Waiting at the fence for your password" : "Asking for your password…")
+                    : jobState.ok ? (window.kind === "remove" ? "Settings and data stay unless you ticked them" : "All " + jobState.steps.length + " steps done")
                     : jobState.failed ? "Stopped at " + jobState.steps[jobState.step]
                     : jobState.steps[jobState.step] + " · step " + (jobState.step + 1) + " of " + jobState.steps.length + " · " + window.percent
             }
+        }
+
+        GatePrompt {
+            id: gate
+            visible: jobState.password && asking
+            Layout.fillWidth: true
         }
 
         RowLayout {

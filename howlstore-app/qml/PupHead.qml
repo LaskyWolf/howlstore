@@ -4,6 +4,7 @@ import QtQuick
 Item {
     id: head
     property bool sleep: false
+    property bool keyed: false  // A key hangs from the tag
     property real mouth: 0      // 0 closed, 1 open
     property real earFront: 0   // degrees, around the ear's base
     property real earBack: 0
@@ -32,4 +33,9 @@ Item {
     Blob { visible: !head.sleep; d: draw.circle(9.4, -14.9, 0.9); fill: "white" }
     Blob { d: "M-9 -1 Q0 5 9 1"; stroke: draw.collar; strokeWidth: 4 }
     Blob { d: draw.circle(1, 4.5, 2.6); fill: draw.tag }
+    Item {
+        visible: head.keyed
+        Blob { d: draw.circle(1, 9.4, 1.9); stroke: draw.tag; strokeWidth: 1.3 }
+        Blob { d: draw.rect(0.35, 11, 1.3, 6.2) + draw.rect(1.6, 14.2, 1.6, 1) + draw.rect(1.6, 16, 1.2, 1); fill: draw.tag }
+    }
 }

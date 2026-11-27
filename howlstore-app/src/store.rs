@@ -20,9 +20,11 @@ pub mod qobject {
         #[qproperty(bool, installed_loading)]
         /// Problems of the last loads, one per line
         #[qproperty(QString, problems)]
+        /// While one password unlocks the store: when that ends, in milliseconds since 1970; otherwise 0
+        #[qproperty(i64, unlocked_until)]
         type Store = super::StoreRust;
 
-        /// Reads the jobs' new output and starts what the queue allows; QML calls it while `busy`.
+        /// Reads the jobs' new output and starts what the queue allows; QML calls it while `busy` or unlocked.
         #[qinvokable]
         fn tick(self: Pin<&mut Store>);
 
@@ -32,6 +34,10 @@ pub mod qobject {
 
         #[qinvokable]
         fn clear_ended(self: Pin<&mut Store>);
+
+        /// Ends the unlock now: the next operation that needs root asks for the password again.
+        #[qinvokable]
+        fn lock(self: Pin<&mut Store>);
 
         /// The whole output of one operation so far.
         #[qinvokable]
@@ -82,6 +88,7 @@ use cxx_qt_lib::QString;
 use howlstore_core::jobs::JobSpec;
 use howlstore_core::queue::Lane;
 use howlstore_system::activity::{lane_name, Activity, Status};
+use howlstore_system::keeper::{Unlock, UnlockEvent};
 use howlstore_system::{installed, paths, update_check::System};
 use serde_json::json;
 
@@ -91,21 +98,34 @@ pub struct StoreRust {
     installed: QString,
     installed_loading: bool,
     problems: QString,
+    unlocked_until: i64,
     jobs: Activity,
     reboot_checked: bool,
+    /// The running unlock: asking for the password, or serving
+    unlock: Option<Unlock>,
+    /// The unlocked helper failed to start in this run: root steps ask with pkexec one by one
+    keeper_failed: bool,
 }
 
 impl Default for StoreRust {
     fn default() -> Self {
-        let jobs = Activity::new(paths::app_data());
+        let mut jobs = Activity::new(paths::app_data());
+        if keeper_installed() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = jobs.use_keeper(&exe);
+            }
+        }
         Self {
             activity: QString::from(&activity_json(&jobs)),
             busy: jobs.busy(),
             installed: QString::from("[]"),
             installed_loading: false,
             problems: QString::default(),
+            unlocked_until: 0,
             jobs,
             reboot_checked: false,
+            unlock: None,
+            keeper_failed: false,
         }
     }
 }
@@ -118,6 +138,7 @@ fn activity_json(jobs: &Activity) -> String {
         .map(|r| {
             let (state, code) = match r.status {
                 Status::Waiting => ("waiting", 0),
+                Status::Password => ("password", 0),
                 Status::Running => ("running", 0),
                 Status::Ended(code) => (if code == 0 { "done" } else { "failed" }, code),
                 Status::Cancelled => ("cancelled", 0),
@@ -168,6 +189,7 @@ impl qobject::Store {
     }
 
     fn tick(mut self: Pin<&mut Self>) {
+        self.as_mut().tick_unlock();
         let ended = self.as_mut().rust_mut().jobs.tick();
         self.as_mut().publish();
         for id in ended {
@@ -176,6 +198,49 @@ impl qobject::Store {
                 _ => -1,
             };
             self.as_mut().job_ended(id as i32, code);
+        }
+    }
+
+    /// Starts the unlock when an operation waits for the password, and follows it.
+    fn tick_unlock(mut self: Pin<&mut Self>) {
+        let mut rust = self.as_mut().rust_mut();
+        let rust = &mut *rust;
+        if rust.unlock.is_none() && rust.jobs.needs_password() {
+            // Started by the store itself, so polkit asks the store's own agent (the password window of the job)
+            let started = if rust.keeper_failed { None } else { Unlock::start(&howlstore_core::jobs::root_helper()).ok() };
+            match started {
+                Some(unlock) => rust.unlock = Some(unlock),
+                None => rust.jobs.release(true),
+            }
+        }
+        let Some(event) = rust.unlock.as_mut().and_then(Unlock::poll) else { return };
+        match event {
+            UnlockEvent::Ready(lasts) => {
+                rust.jobs.set_unlocked(true);
+                let until = chrono::Utc::now().timestamp_millis() + lasts.as_millis() as i64;
+                self.as_mut().set_unlocked_until(until);
+            }
+            UnlockEvent::Refused => {
+                rust.unlock = None;
+                rust.jobs.release(false);
+            }
+            UnlockEvent::Failed(code) => {
+                eprintln!("howl-store: the unlocked root helper ended with {code}; each step asks for the password");
+                rust.unlock = None;
+                rust.keeper_failed = true;
+                rust.jobs.release(true);
+            }
+            UnlockEvent::Ended => {
+                rust.unlock = None;
+                rust.jobs.set_unlocked(false);
+                self.as_mut().set_unlocked_until(0);
+            }
+        }
+    }
+
+    fn lock(mut self: Pin<&mut Self>) {
+        if let Some(unlock) = self.as_mut().rust_mut().unlock.as_mut() {
+            unlock.lock();
         }
     }
 
@@ -286,6 +351,13 @@ impl qobject::Store {
             });
         });
     }
+}
+
+/// The unlocked root helper serves only the installed store and helper; a build run from the source tree asks with
+/// pkexec for each step.
+fn keeper_installed() -> bool {
+    let exe_named_store = std::env::current_exe().is_ok_and(|exe| exe.file_name().is_some_and(|n| n == "howl-store"));
+    exe_named_store && std::path::Path::new(howlstore_core::keeper::KEEPER).is_file() && howlstore_core::jobs::root_helper() == "/usr/lib/howlstore/howlstore-root"
 }
 
 /// A new kernel or core library waits for a restart. Arch: the running kernel's modules were removed by the upgrade.

@@ -10,7 +10,7 @@ QtObject {
 
     function job(name) {
         const titles = ["Install " + name, "Reinstall " + name, "Remove " + name, "Install " + name + " from the AUR"]
-        return window.activity.find(a => (a.state === "running" || a.state === "waiting") && titles.includes(a.title)) ?? null
+        return window.activity.find(a => ["running", "waiting", "password"].includes(a.state) && titles.includes(a.title)) ?? null
     }
     function busy(app) { return job(app.name) !== null }
     // Button texts: Install, Installing…, Reinstalling…, Removing…, then Open once installed

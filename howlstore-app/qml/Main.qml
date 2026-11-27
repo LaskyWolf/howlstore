@@ -79,7 +79,7 @@ ApplicationWindow {
 
     // ── Operations ──
     readonly property var activity: JSON.parse(store.activity)
-    readonly property bool operationsActive: activity.some(a => a.state === "running" || a.state === "waiting")
+    readonly property bool operationsActive: activity.some(a => ["running", "waiting", "password"].includes(a.state))
     property int lastResult: 0      // Last operation's result until Activity is opened: 0 none, 1 succeeded, 2 failed
     property bool jobFailed: false  // A failure nobody has looked at
 
@@ -96,8 +96,9 @@ ApplicationWindow {
         aurReview.start(name, title || name, reinstall === true)
     }
 
-    // Jobs write their output to files; read them a few times a second while anything is queued or running
-    Timer { interval: 300; repeat: true; running: store.busy; onTriggered: store.tick() }
+    // Jobs write their output to files; read them a few times a second while anything is queued or running, and follow
+    // the unlock while it lasts
+    Timer { interval: 300; repeat: true; running: store.busy || store.unlockedUntil > 0; onTriggered: store.tick() }
 
     // One details window per operation. Only an operation that starts while no other runs opens its window by itself;
     // the others are followed in Activity.
@@ -124,10 +125,10 @@ ApplicationWindow {
         window.show(); window.raise(); window.requestActivate()
     }
     onActivityChanged: {
-        const running = activity.filter(a => a.state === "running")
+        const running = activity.filter(a => a.state === "running" || a.state === "password")
         for (const job of activity) {
             if (jobWindows[job.id]) jobWindows[job.id].job = job
-            if (job.state === "running" && !seenRunning[job.id]) {
+            if ((job.state === "running" || job.state === "password") && !seenRunning[job.id]) {
                 seenRunning[job.id] = true
                 // Later: the window that queued it (Remove) claims it in jobWindows once queueJob returns
                 const id = job.id
@@ -149,6 +150,36 @@ ApplicationWindow {
         function onRebootNeeded() { dialogs.information("Restart to finish the update", "A new kernel was installed. Restart when you are ready.") }
     }
     Timer { interval: 3000; running: true; onTriggered: store.checkReboot() }
+
+    // HowlStore's own password agent asks: bring up the window of the operation that waits for the password. A request
+    // with no such operation gets a small window of its own.
+    readonly property var rootAgentObject: typeof rootAgent !== "undefined" ? rootAgent : null
+    Connections {
+        target: root.rootAgentObject
+        function onChanged() {
+            if (!root.rootAgentObject.active) { gateWindow.close(); return }
+            const job = root.activity.find(a => a.state === "password")
+            if (job) root.showJob(job.id)
+            else if (!gateWindow.visible) { gateWindow.show(); gateWindow.raise(); gateWindow.requestActivate() }
+        }
+    }
+    Window {
+        id: gateWindow
+        transientParent: root
+        title: "HowlStore"
+        flags: Qt.Dialog
+        color: palette.window
+        width: 440
+        readonly property int fitHeight: lonePrompt.implicitHeight + 32
+        height: fitHeight
+        minimumWidth: width
+        maximumWidth: width
+        minimumHeight: fitHeight
+        maximumHeight: fitHeight
+        FocusColours { window: gateWindow }
+        onClosing: if (root.rootAgentObject?.active) root.rootAgentObject.cancel()
+        GatePrompt { id: lonePrompt; x: 16; y: 16; width: parent.width - 32 }
+    }
 
     ActivityWindow {
         id: activityWindow
@@ -334,6 +365,12 @@ ApplicationWindow {
                     }
                 }
                 Item { Layout.fillHeight: true }
+                KeyChip {
+                    Layout.fillWidth: true
+                    compact: settings.compactSidebar
+                    until: store.unlockedUntil
+                    onLockNow: store.lock()
+                }
                 ActivityButton {
                     Layout.fillWidth: true
                     compact: settings.compactSidebar

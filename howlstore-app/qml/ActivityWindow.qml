@@ -17,9 +17,9 @@ Window {
     width: 800
     height: 600
 
-    readonly property bool canClear: records.some(r => r.state !== "running" && r.state !== "waiting")
+    readonly property bool canClear: records.some(r => r.state !== "running" && r.state !== "waiting" && r.state !== "password")
     function stateText(r) {
-        return r.state === "waiting" ? "Waiting in the queue" : r.state === "running" ? "Running · progress unavailable"
+        return r.state === "waiting" ? "Waiting in the queue" : r.state === "password" ? "Waiting for your password" : r.state === "running" ? "Running · progress unavailable"
             : r.state === "done" ? "Done" : r.state === "cancelled" ? "Cancelled" : "Failed"
     }
 

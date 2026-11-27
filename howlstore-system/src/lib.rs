@@ -9,6 +9,7 @@ pub mod command;
 pub mod dep11;
 pub mod http;
 pub mod installed;
+pub mod keeper;
 pub mod news;
 pub mod paths;
 pub mod rankings;

@@ -65,12 +65,12 @@ jobs:
           - format: rpm
             image: fedora:latest
             # lld: GNU ld drops a Qt library the generated code needs (qt-build-utils picks lld when it is installed)
-            setup: dnf -y install git gh cargo gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel rpm-build
+            setup: dnf -y install git gh cargo gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel polkit-qt6-1-devel rpm-build
             package: howlstore-x86_64.rpm
           - format: deb
             # Debian's own Rust is too old for the dependencies; this image is Debian 13 with current Rust
             image: rust:1-trixie
-            setup: apt-get update && apt-get -y install gh qt6-base-dev qt6-declarative-dev dpkg-dev
+            setup: apt-get update && apt-get -y install gh qt6-base-dev qt6-declarative-dev libpolkit-qt6-1-dev pkg-config dpkg-dev
             package: howlstore-amd64.deb
     container: ${{ matrix.image }}
     env:
@@ -85,7 +85,7 @@ jobs:
 
       - name: Build and package
         run: |
-          cargo build --release --locked -p howlstore-app
+          cargo build --release --locked -p howlstore-app -p howlstore-system
           packaging/build-package.sh ${{ matrix.format }} target/release/howl-store .
           case "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)" in
             "${TAG#v}") ;;

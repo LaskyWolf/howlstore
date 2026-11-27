@@ -8,6 +8,16 @@
   <vendor_url>https://github.com/LaskyWolf/howlstore</vendor_url>
   <icon_name>io.github.laskywolf.HowlStore</icon_name>
 
+  <!-- One password for the next 10 minutes of the store's own operations. Asked every time (auth_admin), and only in
+       the active session. -->
+  <action id="io.github.laskywolf.howlstore.unlock">
+    <description>Unlock HowlStore for 10 minutes</description>
+    <message>Installs, removals and updates you start in HowlStore during the next 10 minutes will not ask again.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/howlstore/howlstore-root</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">serve</annotate>
+  </action>
+
   <action id="io.github.laskywolf.howlstore.install">
     <description>Install software</description>
     <message>HowlStore needs your password to install software.</message>

@@ -564,6 +564,7 @@ dependencies = [
  "flate2",
  "hex",
  "howlstore-core",
+ "libc",
  "quick-xml",
  "regex",
  "serde_json",

@@ -1,6 +1,8 @@
 // cxx-qt-lib has no QApplication, and the KDE style for Qt Quick Controls needs one, so the window starts here. One window per
 // user: a second start (a KRunner suggestion, a link, the menu) hands its request to the running one over the session bus.
 #include "shell.h"
+#include "agent.h"
+#include <PolkitQt1/Subject>
 #include <QApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -97,12 +99,20 @@ int run_shell(rust::Str url, rust::Str link) {
 
     QQmlApplicationEngine engine;
     engine.addImageProvider("icon", new IconProvider);
+    // HowlStore's own password agent, for this process only: polkit asks it when the store itself runs pkexec. When it
+    // cannot register, polkit asks the desktop's agent as before.
+    auto *agent = new RootAgent(&app);
+    if (!agent->registerListener(PolkitQt1::UnixProcessSubject(QCoreApplication::applicationPid()), "/io/github/laskywolf/HowlStore/PasswordAgent"))
+        qWarning("HowlStore: cannot register its password agent; the desktop's agent asks instead");
+    else engine.rootContext()->setContextProperty("rootAgent", agent);
     engine.load(QUrl(QString::fromUtf8(url.data(), int(url.size()))));
     if (engine.rootObjects().isEmpty()) return 1;
     QObject *root = engine.rootObjects().first();
     mainWindow = qobject_cast<QWindow *>(root);
     // HOWLSTORE_PREVIEW: a page and states to show for a screenshot, e.g. "installed,expanded" (see Main.qml)
     if (qEnvironmentVariableIsSet("HOWLSTORE_PREVIEW")) root->setProperty("preview", qEnvironmentVariable("HOWLSTORE_PREVIEW"));
+    // "password": a real polkit request to the store's own agent, to see its window (nothing runs: the check quits first)
+    if (check && qEnvironmentVariable("HOWLSTORE_PREVIEW").split(',').contains("password")) (new QProcess(&app))->start("pkexec", {"/usr/bin/true"});
     OpenService open(root);
     if (!check && bus.isConnected()) bus.registerVirtualObject("/", &open);
     if (!request.isEmpty()) QMetaObject::invokeMethod(root, "openRequest", Q_ARG(QVariant, request));

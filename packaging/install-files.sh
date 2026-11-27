@@ -1,6 +1,7 @@
 #!/bin/sh
 # Lays out HowlStore's files below DESTDIR, the same for the pacman, rpm and deb packages:
 #   packaging/install-files.sh DESTDIR BINARY
+# howlstore-keeper must sit next to BINARY (cargo build -p howlstore-app -p howlstore-system puts it there).
 # Each package adds its own license file.
 set -eu
 dest=$1
@@ -10,6 +11,8 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 install -Dm755 "$binary" "$dest/usr/bin/howl-store"
 # The steps that need root, and the polkit actions that give their password dialog HowlStore's messages
 install -Dm755 "$src/packaging/howlstore-root" "$dest/usr/lib/howlstore/howlstore-root"
+# The root helper that stays for 10 minutes after one password (howlstore-root serve)
+install -Dm755 "$(dirname "$binary")/howlstore-keeper" "$dest/usr/lib/howlstore/howlstore-keeper"
 install -Dm644 "$src/packaging/io.github.laskywolf.howlstore.policy" "$dest/usr/share/polkit-1/actions/io.github.laskywolf.howlstore.policy"
 # The tray icon that checks for updates, started at login; turn it off in System Settings > Autostart
 install -Dm644 "$src/packaging/io.github.laskywolf.HowlStore.Tray.desktop" "$dest/etc/xdg/autostart/io.github.laskywolf.HowlStore.Tray.desktop"
