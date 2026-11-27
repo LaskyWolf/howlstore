@@ -431,8 +431,9 @@ fn word_start_match(text: &str, needle: &[char], buf: &mut Vec<char>) -> bool {
     buf.windows(needle.len()).enumerate().any(|(at, w)| w == needle && (at == 0 || !letter_or_number(buf[at - 1])))
 }
 
-/// Puts text into `out` in lower case without spaces, dashes, dots and underscores, so "obsstudio" finds "OBS Studio"
-/// and "libre office" finds "LibreOffice". `starts` gets where each word begins in `out`.
+/// Puts text into `out` in lower case without spaces, dashes, dots, underscores and doubled letters, so "obsstudio"
+/// finds "OBS Studio", "libre office" "LibreOffice" and "diiscordd" "Discord". `starts` gets where each word begins in
+/// `out`.
 fn squeeze_into(text: &str, out: &mut Vec<char>, starts: &mut Vec<usize>) {
     out.clear();
     starts.clear();
@@ -442,11 +443,15 @@ fn squeeze_into(text: &str, out: &mut Vec<char>, starts: &mut Vec<usize>) {
             gap = true;
             continue;
         }
+        let c = fold(c);
+        let doubled = c.is_alphabetic() && out.last() == Some(&c);
         if gap {
-            starts.push(out.len());
+            starts.push(out.len() - usize::from(doubled)); // "obs studio": "studio" starts at the kept "s"
             gap = false;
         }
-        out.push(fold(c));
+        if !doubled {
+            out.push(c);
+        }
     }
 }
 
@@ -706,8 +711,10 @@ mod tests {
             aur_app("gimp-plugin-resynthesizer", ""),
             aur_app("gump", ""),
             app_stream("org.videolan.VLC", "VLC", "", repo("vlc")),
+            app_stream("com.discordapp.Discord", "Discord", "", repo("discord")),
+            aur_app("discord-development", ""),
         ];
-        let scores = [0.5, 0.5, 0.5, 0.5, 0.5, 0.1, 0.6, 0.9, 0.5];
+        let scores = [0.5, 0.5, 0.5, 0.5, 0.5, 0.1, 0.6, 0.9, 0.5, 0.5, 0.8];
         let first = |query: &str| rank_search(&apps, query, &scores).first().map(|&i| apps[i].name.as_str());
         for (query, app) in [
             ("firfox", "Firefox"),  // missing letter
@@ -721,6 +728,11 @@ mod tests {
             ("obs-studio", "OBS Studio"),
             ("libre office", "LibreOffice"), // extra space
             ("gimp", "GNU Image Manipulation Program"), // exact package name
+            ("diiscordd", "Discord"),                    // doubled letters count once, so this is exact
+            ("diiiiscorrrd", "Discord"),
+            ("kriiitaa", "Krita"),
+            ("gimpp", "GNU Image Manipulation Program"), // not "gimp-plugin", which contains "gimpp" once squeezed
+            ("libreofice", "LibreOffice"),               // a missing double letter too
         ] {
             assert_eq!(first(query), Some(app), "{query}");
         }
@@ -728,7 +740,7 @@ mod tests {
         let gimp: Vec<usize> = rank_search(&apps, "gimp", &scores);
         assert_eq!(gimp[..3], [5, 6, 7]);
         assert_eq!(first("vlx"), None); // three letters allow no typo: too many names are one away
-        assert!(rank_search(&apps, "krtaaa", &scores).is_empty()); // six letters allow one typo, not two
+        assert!(rank_search(&apps, "fyrefax", &scores).is_empty()); // seven letters allow one typo, not two
     }
 
     #[test]
