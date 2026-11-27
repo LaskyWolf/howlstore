@@ -1,7 +1,9 @@
 //! The rules of the unlocked root helper ("keeper"). One password starts it as root for [`LIFETIME`]; during that time
-//! the store's own jobs reach `howlstore-root` through its socket instead of asking again. This module holds what can be
-//! checked without the system: the request format, which requests are accepted, and the family tree of processes.
+//! the store's own jobs reach `howlstore-root` through its socket instead of asking again. Each request must match an
+//! [`Allow`] the store sent for a job it started, and each allowance serves one request. This module holds what can be
+//! checked without the system: the request format, the allowances, and the family tree of processes.
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,6 +19,61 @@ pub const VERBS: &[&str] = &["install", "remove", "install-files", "install-self
 const MAX_ARGS: usize = 1000;
 const MAX_ARG_BYTES: usize = 4096;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
+
+/// The folder of the `pkexec` stand-in that jobs run while the keeper is in use. It belongs to root, like everything
+/// else in a job's PATH then.
+pub const SHIM_DIR: &str = "/usr/lib/howlstore/bin";
+
+/// A job's PATH while the keeper is in use: root-owned folders only, so nothing the user can write replaces a program.
+pub fn job_path(shim_dir: &str) -> String {
+    format!("{shim_dir}:/usr/local/sbin:/usr/local/bin:/usr/bin")
+}
+
+/// One root step the store expects from a job it started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Allow {
+    /// Exactly these arguments of `howlstore-root`
+    Exact(Vec<String>),
+    /// `verb`, flags from `flags`, then one or more files: absolute paths without `.` or `..`, each inside one of `dirs`
+    /// (anywhere when `dirs` is empty). For steps whose files a script names at run time.
+    Files { verb: String, flags: Vec<String>, dirs: Vec<String> },
+}
+
+impl Allow {
+    pub fn matches(&self, args: &[String]) -> bool {
+        match self {
+            Allow::Exact(expected) => expected == args,
+            Allow::Files { verb, flags, dirs } => {
+                let Some((first, rest)) = args.split_first() else { return false };
+                // Checked as text: Path::components would drop "." and "//" silently
+                let plain = |file: &str| file.strip_prefix('/').is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")));
+                let inside = |file: &str| dirs.is_empty() || dirs.iter().any(|dir| file.starts_with(&format!("{}/", dir.trim_end_matches('/'))));
+                first == verb
+                    && rest.iter().any(|a| !a.starts_with("--"))
+                    && rest.iter().all(|a| if a.starts_with("--") { flags.contains(a) } else { plain(a) && inside(a) })
+            }
+        }
+    }
+}
+
+/// What the store tells its keeper, one JSON line each, over the keeper's stdin: only the store holds that pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Order {
+    /// Job `job` starts and will ask for `step`
+    Allow { job: u64, step: Allow },
+    /// Job `job` ended: its unused allowances go
+    Forget { job: u64 },
+}
+
+/// The four user ids (real, effective, saved, filesystem) from the text of `/proc/<pid>/status`. It stays readable when
+/// the process is not dumpable, unlike the owner of `/proc/<pid>`.
+pub fn parse_uids(status: &str) -> Option<[u32; 4]> {
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    let ids: Vec<u32> = line.split_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    ids.try_into().ok()
+}
 
 /// The socket of a user's keeper. `/run/howlstore` belongs to root; the socket belongs to the user, mode 0600.
 pub fn socket_path(uid: u32) -> PathBuf {
@@ -136,6 +193,44 @@ mod tests {
         assert_eq!(parse_stat(stat), Some((1000, 987654)));
         assert_eq!(parse_stat("1 (systemd)"), None);
         assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[test]
+    fn allowances_match_only_their_step() {
+        let exact = Allow::Exact(args(&["install", "--needed", "krita"]));
+        assert!(exact.matches(&args(&["install", "--needed", "krita"])));
+        assert!(!exact.matches(&args(&["install", "krita"])));
+        assert!(!exact.matches(&args(&["remove", "krita"])));
+        let built = Allow::Files { verb: "install-files".into(), flags: args(&["--needed", "--deps"]), dirs: args(&["/home/u/.cache/HowlStore/aur-build/foo/"]) };
+        let dir = "/home/u/.cache/HowlStore/aur-build/foo";
+        assert!(built.matches(&args(&["install-files", "--needed", &format!("{dir}/foo-1-x86_64.pkg.tar.zst")])));
+        assert!(built.matches(&args(&["install-files", &format!("{dir}/a.pkg.tar.zst"), "--deps", &format!("{dir}/sub/b.pkg.tar.zst")])));
+        for refused in [
+            vec!["install-files".to_string()],
+            args(&["install-files", "--needed"]),
+            args(&["install-files", "/home/u/evil.pkg.tar.zst"]),
+            args(&["install-files", &format!("{dir}/../../evil.pkg.tar.zst")]),
+            args(&["install-files", &format!("{dir}/./a.pkg.tar.zst")]),
+            args(&["install-files", "/home/u/.cache/HowlStore/aur-build/foobar/a.pkg.tar.zst"]),
+            args(&["install-files", "--overwrite=*", &format!("{dir}/a.pkg.tar.zst")]),
+            args(&["install-self", &format!("{dir}/a.pkg.tar.zst")]),
+            args(&["install-files", "relative.pkg.tar.zst"]),
+        ] {
+            assert!(!built.matches(&refused), "{refused:?}");
+        }
+        let anywhere = Allow::Files { verb: "install-self".into(), flags: vec![], dirs: vec![] };
+        assert!(anywhere.matches(&args(&["install-self", "/tmp/tmp.x/howlstore-2.pkg.tar.zst"])));
+        assert!(!anywhere.matches(&args(&["install-self", "/tmp/../etc/x"])));
+        let order = Order::Allow { job: 3, step: built.clone() };
+        assert_eq!(serde_json::from_str::<Order>(&serde_json::to_string(&order).unwrap()).unwrap(), order);
+    }
+
+    #[test]
+    fn uids_come_from_status() {
+        assert_eq!(parse_uids("Name:\tx\nUid:\t1000\t1000\t1000\t1000\nGid:\t1\n"), Some([1000; 4]));
+        assert_eq!(parse_uids("Uid:\t1000\t0\t0\t0\n"), Some([1000, 0, 0, 0]));
+        assert_eq!(parse_uids("Uid:\t1000\n"), None);
+        assert_eq!(parse_uids("Gid:\t1\n"), None);
     }
 
     #[test]

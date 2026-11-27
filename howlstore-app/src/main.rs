@@ -9,7 +9,6 @@ mod updates;
 
 use howlstore_core::appimage_import::{import_app_image, replace_app_image};
 use howlstore_core::updates::UpdateEntry;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const USAGE: &str = "Usage: howl-store [LINK]
@@ -114,11 +113,13 @@ fn check_updates() -> i32 {
 }
 
 fn main() {
-    // The owner of /proc/self is the effective user
-    if std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+    if unsafe { libc::geteuid() } == 0 {
         eprintln!("Run HowlStore as your normal user. Package managers request elevation when needed.");
         std::process::exit(1);
     }
+    // Other processes of the user can no longer attach a debugger or write into the store's memory, so they cannot make
+    // it start root jobs while it is unlocked. Its jobs are separate programs and stay dumpable.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--root-client") {
         std::process::exit(root_client(&args[1..]));

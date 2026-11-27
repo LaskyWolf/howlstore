@@ -3,8 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // The question of HowlStore's own polkit agent (`rootAgent`, see cpp/agent.h), in the window of the operation that waits
-// for it. It names what polkit unlocks. The typed text goes from the field straight to the agent, which empties the
-// field: no QML property or JavaScript string holds it.
+// for it. It names what polkit unlocks. The agent reads the typed text from the field in C++ and empties the field: no
+// QML or JavaScript code here copies it.
 Rectangle {
     id: gate
     readonly property var agent: typeof rootAgent !== "undefined" ? rootAgent : null

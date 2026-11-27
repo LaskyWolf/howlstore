@@ -1,7 +1,9 @@
 //! Every package operation of this session: waiting in the queue, running in its lane, or ended. The interface calls
 //! [`Activity::tick`] a few times a second; it reads the jobs' output and starts what the queue allows.
 
+use crate::keeper::Orders;
 use howlstore_core::jobs::{clear_job, keep_job_log, launch_job, read_job, JobSpec, JobState, JobWatcher, Poll};
+use howlstore_core::keeper::{job_path, Order};
 use howlstore_core::queue::{Lane, Queue};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,9 +57,11 @@ pub struct Activity {
     queue: Queue<JobSpec>,
     records: Vec<Record>,
     watchers: HashMap<Lane, (u64, JobWatcher)>,
-    /// Folder of the `pkexec` stand-in that asks the unlocked root helper first; None when it is not in use
-    shim: Option<PathBuf>,
-    unlocked: bool,
+    /// The PATH of every job while the unlocked root helper is in use: root-owned folders only, the first one holding
+    /// the `pkexec` stand-in that asks the helper first. None when it is not in use.
+    job_path: Option<String>,
+    /// The unlocked helper's allowances, while it serves
+    orders: Option<Orders>,
     held: Vec<(u64, Lane, JobSpec)>,
 }
 
@@ -69,8 +73,8 @@ impl Activity {
             queue: Queue::default(),
             records: Vec::new(),
             watchers: HashMap::new(),
-            shim: None,
-            unlocked: false,
+            job_path: None,
+            orders: None,
             held: Vec::new(),
         };
         for lane in Lane::ALL {
@@ -113,17 +117,11 @@ impl Activity {
         !self.queue.is_idle()
     }
 
-    /// From now on jobs that need root wait for [`Activity::set_unlocked`], and their `pkexec` runs `store_exe
-    /// --root-client`, which asks the unlocked root helper before pkexec.
-    pub fn use_keeper(&mut self, store_exe: &std::path::Path) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = self.data.join("bin");
-        std::fs::create_dir_all(&dir)?;
-        let quoted = store_exe.to_string_lossy().replace('\'', "'\\''");
-        std::fs::write(dir.join("pkexec"), format!("#!/bin/sh\nexec '{quoted}' --root-client \"$@\"\n"))?;
-        std::fs::set_permissions(dir.join("pkexec"), std::fs::Permissions::from_mode(0o700))?;
-        self.shim = Some(dir);
-        Ok(())
+    /// From now on jobs that need root wait for [`Activity::set_unlocked`], and every job runs with a PATH of root-owned
+    /// folders that starts with `shim_dir`, whose `pkexec` asks the unlocked root helper before pkexec. No folder the
+    /// user can write is in it, so nothing planted there runs in a job.
+    pub fn use_keeper(&mut self, shim_dir: &str) {
+        self.job_path = Some(job_path(shim_dir));
     }
 
     /// True while a job waits for the password.
@@ -131,10 +129,11 @@ impl Activity {
         !self.held.is_empty()
     }
 
-    /// Unlocked, the jobs that wait for the password start, and the next ones start at once.
-    pub fn set_unlocked(&mut self, unlocked: bool) {
-        self.unlocked = unlocked;
-        if unlocked {
+    /// Unlocked (`Some`), the jobs that wait for the password start, and the next ones start at once. Each job that
+    /// needs root first allows its own root steps through `orders`.
+    pub fn set_unlocked(&mut self, orders: Option<Orders>) {
+        self.orders = orders;
+        if self.orders.is_some() {
             self.release(true);
         }
     }
@@ -176,9 +175,8 @@ impl Activity {
             spec.env.push(("SUDO_ASKPASS".into(), askpass.to_string_lossy().into_owned()));
         }
         spec.env.push(("LC_ALL".into(), "C.UTF-8".into()));
-        if let Some(shim) = &self.shim {
-            let path = std::env::var("PATH").unwrap_or_default();
-            spec.env.push(("PATH".into(), format!("{}:{path}", shim.display())));
+        if let Some(path) = &self.job_path {
+            spec.env.push(("PATH".into(), path.clone()));
         }
         let record =
             Record { id: 0, title: spec.title.clone(), lane, steps: spec.steps.clone(), status: Status::Waiting, log: String::new(), markers: Vec::new() };
@@ -231,6 +229,7 @@ impl Activity {
             }
             if let Poll::Ended(code) = poll {
                 self.watchers.remove(&lane);
+                self.forget(id);
                 self.set_status(id, Status::Ended(code));
                 let dir = self.dir(lane);
                 keep_job_log(&dir);
@@ -258,7 +257,7 @@ impl Activity {
                 return;
             }
             for job in started {
-                if self.shim.is_some() && !self.unlocked && needs_root(&job.job) {
+                if self.job_path.is_some() && self.orders.is_none() && needs_root(&job.job) {
                     self.set_status(job.id, Status::Password);
                     self.held.push((job.id, job.lane, job.job));
                 } else {
@@ -270,6 +269,12 @@ impl Activity {
 
     fn launch(&mut self, id: u64, lane: Lane, spec: &JobSpec) {
         let dir = self.dir(lane);
+        // The helper serves this job's root steps and nothing else, each once. Without it they ask with pkexec.
+        if let Some(orders) = &self.orders {
+            for step in &spec.root_steps {
+                orders.send(&Order::Allow { job: id, step: step.clone() });
+            }
+        }
         match launch_job(&dir, spec) {
             Ok(()) => {
                 self.set_status(id, Status::Running);
@@ -280,15 +285,24 @@ impl Activity {
                     record.log = error;
                     record.status = Status::Ended(-1);
                 }
+                self.forget(id);
                 self.queue.finish(lane); // Free the lane; pump starts the next one
             }
         }
     }
+
+    /// Withdraws what an ended job did not use.
+    fn forget(&self, id: u64) {
+        if let Some(orders) = &self.orders {
+            orders.send(&Order::Forget { job: id });
+        }
+    }
 }
 
-/// True when the job reaches the root helper: it runs pkexec, or a script that calls `pkexec "$HOWLSTORE_ROOT"`.
+/// True when the job has root steps the unlocked helper may serve. Other jobs that run pkexec ask for the password
+/// themselves, through the desktop's agent.
 fn needs_root(spec: &JobSpec) -> bool {
-    spec.program.file_name().is_some_and(|name| name == "pkexec") || spec.args.iter().any(|a| a.contains("HOWLSTORE_ROOT"))
+    !spec.root_steps.is_empty()
 }
 
 fn write_askpass(path: &std::path::Path) -> std::io::Result<()> {
@@ -384,19 +398,21 @@ mod tests {
     }
 
     #[test]
-    fn root_jobs_wait_for_the_unlock() {
+    fn root_jobs_wait_for_the_unlock_and_allow_only_their_steps() {
+        use howlstore_core::keeper::Allow;
         use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
-        let fake = data.path().join("pkexec"); // Named like pkexec: a job that needs root
-        std::fs::write(&fake, "#!/bin/sh\necho \"root $*\"\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let root = |title: &str| JobSpec { title: title.into(), program: fake.clone(), args: vec!["install".into()], ..Default::default() };
+        let shim = data.path().join("shim"); // Stands for the root-owned /usr/lib/howlstore/bin
+        std::fs::create_dir(&shim).unwrap();
+        std::fs::write(shim.join("pkexec"), "#!/bin/sh\necho \"root $*\"\n").unwrap();
+        std::fs::set_permissions(shim.join("pkexec"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let step = Allow::Exact(vec!["install".into(), "a".into()]);
+        let root = |title: &str| JobSpec { root_steps: vec![step.clone()], ..sh(title, "pkexec install a") };
         let mut activity = Activity::new(data.path().join("store"));
-        activity.use_keeper(std::path::Path::new("/usr/bin/howl-store")).unwrap();
-        let shim = std::fs::read_to_string(data.path().join("store/bin/pkexec")).unwrap();
-        assert_eq!(shim, "#!/bin/sh\nexec '/usr/bin/howl-store' --root-client \"$@\"\n");
+        activity.use_keeper(&shim.to_string_lossy());
         let held = activity.push(Lane::Pacman, root("Install a")).unwrap();
-        let plain = activity.push(Lane::Flatpak, sh("Install b", "echo $PATH")).unwrap();
+        // pkexec without root steps, like an install a desktop request asked for: not held, never allowed
+        let plain = activity.push(Lane::Flatpak, sh("Install b", "pkexec other; echo $PATH")).unwrap();
         let status = |a: &Activity, id| a.record(id).unwrap().status;
         assert_eq!((status(&activity, held), status(&activity, plain)), (Status::Password, Status::Running));
         assert!(activity.needs_password());
@@ -405,14 +421,19 @@ mod tests {
             activity.tick();
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(activity.record(plain).unwrap().log.starts_with(&format!("{}:", data.path().join("store/bin").display())));
-        activity.set_unlocked(true);
+        assert_eq!(activity.record(plain).unwrap().log, format!("root other\n{}\n", job_path(&shim.to_string_lossy())));
+        let heard = data.path().join("orders");
+        activity.set_unlocked(Some(Orders::new(std::fs::File::create(&heard).unwrap())));
         assert!(!activity.needs_password());
         run_until_idle(&mut activity);
         assert_eq!(status(&activity, held), Status::Ended(0));
-        assert_eq!(activity.record(held).unwrap().log, "root install\n");
+        assert_eq!(activity.record(held).unwrap().log, "root install a\n");
+        let allow = serde_json::to_string(&Order::Allow { job: held, step: step.clone() }).unwrap();
+        let forget = serde_json::to_string(&Order::Forget { job: held }).unwrap();
+        let orders = std::fs::read_to_string(&heard).unwrap();
+        assert_eq!(orders, format!("{allow}\n{forget}\n"), "only the held job's step, withdrawn when it ended");
         // Locked again: a cancelled password cancels the job and frees its lane
-        activity.set_unlocked(false);
+        activity.set_unlocked(None);
         let refused = activity.push(Lane::Pacman, root("Install c")).unwrap();
         let next = activity.push(Lane::Pacman, root("Install d")).unwrap();
         assert_eq!((status(&activity, refused), status(&activity, next)), (Status::Password, Status::Waiting));
@@ -421,5 +442,25 @@ mod tests {
         activity.release(false);
         assert_eq!(status(&activity, next), Status::Cancelled);
         assert!(!activity.busy());
+    }
+
+    #[test]
+    fn programs_planted_in_the_data_folder_never_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let store = data.path().join("store");
+        let planted = data.path().join("planted");
+        std::fs::create_dir_all(store.join("bin")).unwrap();
+        for name in ["setsid", "bash", "pacman", "curl", "pkexec"] {
+            let path = store.join("bin").join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho {name} >> '{}'\n", planted.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut activity = Activity::new(&store);
+        activity.use_keeper("/nonexistent/howlstore-shim");
+        let job = activity.push(Lane::Pacman, sh("Install a", "pacman --version; curl --version; pkexec --version; true")).unwrap();
+        run_until_idle(&mut activity);
+        assert_eq!(activity.record(job).unwrap().status, Status::Ended(0));
+        assert!(!planted.exists(), "ran: {}", std::fs::read_to_string(&planted).unwrap_or_default());
     }
 }

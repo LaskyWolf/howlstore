@@ -32,8 +32,8 @@ public:
     QString info() const { return m_info; }
     QString error() const { return m_error; }
 
-    // Takes the text of `field` (a TextField), empties the field and answers the request with it. The text never passes
-    // through a QML property or a JavaScript string.
+    // Reads the text of `field` (a TextField) through its `text` property, empties the field and answers the request with
+    // it. No QML or JavaScript code copies the text; Qt itself keeps copies HowlStore cannot wipe.
     Q_INVOKABLE void respond(QObject *field);
     Q_INVOKABLE void cancel();
 

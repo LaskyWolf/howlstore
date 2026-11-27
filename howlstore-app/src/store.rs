@@ -111,9 +111,7 @@ impl Default for StoreRust {
     fn default() -> Self {
         let mut jobs = Activity::new(paths::app_data());
         if keeper_installed() {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = jobs.use_keeper(&exe);
-            }
+            jobs.use_keeper(howlstore_core::keeper::SHIM_DIR);
         }
         Self {
             activity: QString::from(&activity_json(&jobs)),
@@ -171,7 +169,13 @@ fn parse_job(lane: &str, spec: &str) -> Result<(Lane, JobSpec), String> {
         steps: strings("steps"),
         cwd: Some(text("cwd")).filter(|c| !c.is_empty()).map(Into::into),
         env: Vec::new(),
+        root_steps: serde_json::from_value(value["rootSteps"].clone()).unwrap_or_default(),
     };
+    // pkexec of the root helper: that one step, exactly
+    let mut spec = spec;
+    if spec.program.as_os_str() == "pkexec" && spec.args.first().is_some_and(|h| *h == howlstore_core::jobs::root_helper()) && spec.args.len() > 1 {
+        spec.root_steps.push(howlstore_core::keeper::Allow::Exact(spec.args[1..].to_vec()));
+    }
     if spec.title.is_empty() || spec.program.as_os_str().is_empty() {
         return Err("Invalid operation: title and program are needed".into());
     }
@@ -216,7 +220,8 @@ impl qobject::Store {
         let Some(event) = rust.unlock.as_mut().and_then(Unlock::poll) else { return };
         match event {
             UnlockEvent::Ready(lasts) => {
-                rust.jobs.set_unlocked(true);
+                let orders = rust.unlock.as_ref().map(Unlock::orders);
+                rust.jobs.set_unlocked(orders);
                 let until = chrono::Utc::now().timestamp_millis() + lasts.as_millis() as i64;
                 self.as_mut().set_unlocked_until(until);
             }
@@ -232,7 +237,7 @@ impl qobject::Store {
             }
             UnlockEvent::Ended => {
                 rust.unlock = None;
-                rust.jobs.set_unlocked(false);
+                rust.jobs.set_unlocked(None);
                 self.as_mut().set_unlocked_until(0);
             }
         }
@@ -357,7 +362,10 @@ impl qobject::Store {
 /// pkexec for each step.
 fn keeper_installed() -> bool {
     let exe_named_store = std::env::current_exe().is_ok_and(|exe| exe.file_name().is_some_and(|n| n == "howl-store"));
-    exe_named_store && std::path::Path::new(howlstore_core::keeper::KEEPER).is_file() && howlstore_core::jobs::root_helper() == "/usr/lib/howlstore/howlstore-root"
+    exe_named_store
+        && std::path::Path::new(howlstore_core::keeper::KEEPER).is_file()
+        && std::path::Path::new(howlstore_core::keeper::SHIM_DIR).join("pkexec").is_file()
+        && howlstore_core::jobs::root_helper() == "/usr/lib/howlstore/howlstore-root"
 }
 
 /// A new kernel or core library waits for a restart. Arch: the running kernel's modules were removed by the upgrade.

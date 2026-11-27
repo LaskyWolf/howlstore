@@ -536,6 +536,7 @@ dependencies = [
  "cxx-qt-lib",
  "howlstore-core",
  "howlstore-system",
+ "libc",
  "serde_json",
  "tempfile",
 ]

@@ -122,6 +122,9 @@ pub struct JobSpec {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
+    /// The root helper steps this job will ask for. Only these can run through the unlocked helper; a job without any
+    /// asks with pkexec at each step.
+    pub root_steps: Vec<crate::keeper::Allow>,
 }
 
 /// The store's root helper, run with pkexec. Installed, polkit gives its password dialog the store's own messages. A debug
@@ -151,9 +154,11 @@ pub fn launch_job(dir: &Path, spec: &JobSpec) -> Result<(), String> {
     let meta = serde_json::to_vec(&Meta { title: spec.title.clone(), steps: spec.steps.clone() }).expect("plain strings");
     let temporary = dir.join("job.json.tmp");
     fs::write(&temporary, meta).and_then(|_| fs::rename(&temporary, dir.join("job.json"))).map_err(|_| format!("Cannot write in {}", dir.display()))?;
-    let mut runner = Command::new("setsid");
-    runner.args(["bash", "-c", runner_script(), "howl-store-job"]).arg(dir).arg(&spec.program).args(&spec.args);
+    // By absolute path: the job's PATH is only searched for the job's own program
+    let mut runner = Command::new("/usr/bin/setsid");
+    runner.args(["/usr/bin/bash", "-c", runner_script(), "howl-store-job"]).arg(dir).arg(&spec.program).args(&spec.args);
     runner.env("HOWLSTORE_ROOT", root_helper()).envs(spec.env.iter().map(|(k, v)| (k, v)));
+    runner.env_remove("BASH_ENV").env_remove("ENV"); // Files bash would read before the runner script
     runner.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(cwd) = &spec.cwd {
         runner.current_dir(cwd);
@@ -256,6 +261,26 @@ mod tests {
         assert!(watcher.read_new(false).contains("out") && watcher.read_new(false).is_empty());
         clear_job(&job);
         assert_eq!(read_job(&job).state, JobState::None);
+    }
+
+    #[test]
+    fn programs_planted_in_the_path_do_not_start_the_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let planted = root.path().join("bin");
+        fs::create_dir(&planted).unwrap();
+        for name in ["setsid", "bash"] {
+            let path = planted.join(name);
+            fs::write(&path, format!("#!/bin/sh\ntouch '{}/ran-{name}'\nexec /usr/bin/{name} \"$@\"\n", root.path().display())).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let job = root.path().join("job");
+        let mut spec = sh("Planted", "echo fine");
+        spec.program = "/usr/bin/sh".into();
+        spec.env.push(("PATH".into(), format!("{}:/usr/bin", planted.display())));
+        launch_job(&job, &spec).unwrap();
+        assert_eq!(wait(&JobWatcher::new(&job)), Poll::Ended(0));
+        assert!(!root.path().join("ran-setsid").exists() && !root.path().join("ran-bash").exists());
     }
 
     #[test]

@@ -327,6 +327,13 @@ fn build_spec(plan: &Plan) -> Result<serde_json::Value, (String, String)> {
     howlstore_system::http::save(&chroot.join("pacman.conf"), conf.as_bytes())
         .map_err(|e| ("Cannot prepare the build".to_string(), format!("Cannot write {}/pacman.conf: {e}", chroot.display())))?;
     let root_dir = plan.files.get(&plan.roots[0]).and_then(ReviewSnapshot::path).unwrap_or_else(|| Path::new("/").to_path_buf());
+    // The script installs the files it built, each inside the folder of its package; it names them with realpath
+    let folders: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.split_once('\t'))
+        .map(|(_, folder)| std::fs::canonicalize(folder).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| folder.to_string()))
+        .collect();
+    let root_steps = [howlstore_core::keeper::Allow::Files { verb: "install-files".into(), flags: vec!["--needed".into(), "--deps".into()], dirs: folders }];
     let mut args = vec!["-c".to_string(), aur_build_script().to_string(), "howl-store-aur".into(), plan.roots.join(" ")];
     args.push(if plan.reinstall { String::new() } else { "--needed".into() });
     args.push(chroot.to_string_lossy().into_owned());
@@ -338,5 +345,6 @@ fn build_spec(plan: &Plan) -> Result<serde_json::Value, (String, String)> {
         "cwd": root_dir,
         "steps": ["Prepare", "Download", "Build", "Install"],
         "stepMarkers": ["", "Retrieving sources", "Making package", "Installing package"],
+        "rootSteps": root_steps,
     }))
 }

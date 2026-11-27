@@ -150,6 +150,20 @@ pub struct UpdatePlan {
     pub self_url: Option<String>,
 }
 
+/// The root helper steps [`update_script`] asks for (see [`crate::jobs::JobSpec::root_steps`]): the upgrade, and the
+/// store's own package, which the script downloads or builds in a temporary folder.
+pub fn update_root_steps(plan: &UpdatePlan) -> Vec<crate::keeper::Allow> {
+    use crate::keeper::Allow;
+    let mut steps = Vec::new();
+    if plan.family == Family::Arch && plan.system {
+        steps.push(Allow::Exact(vec!["upgrade".into()]));
+    }
+    if plan.family == Family::Arch && plan.self_url.is_some() {
+        steps.push(Allow::Files { verb: "install-self".into(), flags: Vec::new(), dirs: Vec::new() });
+    }
+    steps
+}
+
 /// The bash script of an update run and the names of its steps. `$1` is the store's program (it imports the AppImages),
 /// the other arguments are "id<TAB>url<TAB>name" per AppImage. Each step prints "==> <name>" first. A failed system
 /// upgrade stops everything; a failed AUR, Flatpak, AppImage or HowlStore step is reported and the script goes on,

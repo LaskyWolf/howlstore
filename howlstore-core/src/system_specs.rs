@@ -7,7 +7,7 @@ use crate::jobs::root_args;
 use crate::launchers::version_diff;
 use crate::news::NewsItem;
 use crate::packages::valid_package_name;
-use crate::updates::{update_script, UpdateEntry, UpdatePlan};
+use crate::updates::{update_root_steps, update_script, UpdateEntry, UpdatePlan};
 use chrono::NaiveDate;
 use regex::Regex;
 use serde::Deserialize;
@@ -121,7 +121,9 @@ fn script_job(lane: &str, title: &str, plan: &UpdatePlan, exe: &str, images: &[&
     let (script, steps) = update_script(plan);
     let mut args = vec!["-c".to_string(), script, "howl-store-update".into(), exe.into()];
     args.extend(image_items(images));
-    job(lane, title, "bash", args, steps)
+    let mut job = job(lane, title, "bash", args, steps);
+    job["rootSteps"] = json!(update_root_steps(plan));
+    job
 }
 
 /// One run for everything: the system first (a full pacman -Syu), then the AUR, Flatpak, AppImages and the store itself.

@@ -221,7 +221,8 @@ ApplicationWindow {
                 + (answer.source ? "\nApp source: " + answer.source : "")
                 + (answer.runtimeSource ? "\nRuntime source: " + answer.runtimeSource : "")
                 + (answer.source ? "\n\nOnly continue if you trust these sources: they are added to the system and its updates come from them." : ""))) {
-            // Installing a file needs an administrator, so one pkexec session installs it
+            // Installing a file needs an administrator, so one pkexec session installs it. Other programs can send this
+            // request, so it has no rootSteps: the unlocked helper never serves it and polkit always asks
             queueJob("flatpak", {
                 title: "Install " + answer.name,
                 program: "bash",
