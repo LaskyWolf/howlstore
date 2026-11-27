@@ -213,6 +213,9 @@ pub(crate) fn letter_or_number(c: char) -> bool {
 
 /// Simple one-to-one case folding, as Qt::CaseInsensitive compares.
 pub(crate) fn fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase(); // Same answer, without the Unicode tables: most search text is ASCII
+    }
     let mut lower = c.to_lowercase();
     match (lower.next(), lower.next()) {
         (Some(l), None) => l,
@@ -222,14 +225,6 @@ pub(crate) fn fold(c: char) -> char {
 
 fn folded(text: &str) -> Vec<char> {
     text.chars().map(fold).collect()
-}
-
-/// Every position where needle starts in text, ignoring case.
-fn match_positions(text: &[char], needle: &[char]) -> Vec<usize> {
-    if text.len() < needle.len() {
-        return Vec::new();
-    }
-    (0..=text.len() - needle.len()).filter(|&at| text[at..at + needle.len()] == *needle).collect()
 }
 
 pub fn normalize_component_id(id: &str) -> String {
@@ -429,37 +424,117 @@ pub fn category_group(categories: &[&str]) -> &'static str {
     GROUPS.iter().find(|(_, ids)| ids.iter().any(|id| categories.contains(id))).map_or("", |(group, _)| group)
 }
 
-/// True when a word in text starts with needle: "spo" finds "Spotify client", not "transport".
-fn word_start_match(text: &str, needle: &[char]) -> bool {
-    let text = folded(text);
-    match_positions(&text, needle).into_iter().any(|at| at == 0 || !letter_or_number(text[at - 1]))
+/// True when a word in text starts with needle: "spo" finds "Spotify client", not "transport". `buf` is scratch space.
+fn word_start_match(text: &str, needle: &[char], buf: &mut Vec<char>) -> bool {
+    buf.clear();
+    buf.extend(text.chars().map(fold));
+    buf.windows(needle.len()).enumerate().any(|(at, w)| w == needle && (at == 0 || !letter_or_number(buf[at - 1])))
 }
 
-/// Indexes of entries matching query, best first: exact name, name prefix, name or package, then a word in keywords or
-/// summary. Within a tier the higher score comes first.
+/// Puts text into `out` in lower case without spaces, dashes, dots and underscores, so "obsstudio" finds "OBS Studio"
+/// and "libre office" finds "LibreOffice". `starts` gets where each word begins in `out`.
+fn squeeze_into(text: &str, out: &mut Vec<char>, starts: &mut Vec<usize>) {
+    out.clear();
+    starts.clear();
+    let mut gap = true;
+    for c in text.chars() {
+        if c.is_whitespace() || matches!(c, '-' | '_' | '.') {
+            gap = true;
+            continue;
+        }
+        if gap {
+            starts.push(out.len());
+            gap = false;
+        }
+        out.push(fold(c));
+    }
+}
+
+/// The fewest typos (a wrong, missing, extra or swapped letter each) that turn the start of text into query, when it
+/// is at most `max`: "krta" is 1 from "krita", "thunderbrid" 1 from "thunderbird-mail". `cells` is scratch space.
+fn typos_from_start(text: &[char], query: &[char], max: usize, cells: &mut Vec<usize>) -> Option<usize> {
+    // Edit distance table, three rows kept: cell j of row i is the typos between text[..i] and query[..j].
+    let w = query.len() + 1;
+    cells.clear();
+    cells.extend(0..w);
+    cells.resize(3 * w, 0);
+    let mut best = query.len();
+    for i in 1..=text.len().min(query.len() + max) {
+        let (row, up, up2) = ((i % 3) * w, ((i - 1) % 3) * w, ((i + 1) % 3) * w);
+        cells[row] = i;
+        for j in 1..w {
+            let wrong = usize::from(text[i - 1] != query[j - 1]);
+            let mut typos = (cells[up + j] + 1).min(cells[row + j - 1] + 1).min(cells[up + j - 1] + wrong);
+            if i > 1 && j > 1 && text[i - 1] == query[j - 2] && text[i - 2] == query[j - 1] {
+                typos = typos.min(cells[up2 + j - 2] + 1);
+            }
+            cells[row + j] = typos;
+        }
+        best = best.min(cells[row + w - 1]);
+        // Rows never get better than their best cell, so stop once a whole row is over the limit.
+        if cells[row..row + w].iter().all(|&typos| typos > max) {
+            break;
+        }
+    }
+    (best <= max).then_some(best)
+}
+
+/// Indexes of entries matching query, best first: exact name or package, name prefix, name or package containing it,
+/// a word in keywords or summary, then a name or package a typo or two away. Names ignore case, spaces and dashes.
+/// Within a tier the higher score comes first.
 pub fn rank_search(apps: &[CatalogApp], query: &str, scores: &[f64]) -> Vec<usize> {
     let needle = folded(query.trim());
-    if needle.is_empty() {
+    // Scratch space reused for every entry: no allocation per entry keeps a search over the AUR fast.
+    let (mut wanted, mut name, mut package, mut buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut starts, mut package_starts, mut cells) = (Vec::new(), Vec::new(), Vec::new());
+    squeeze_into(query, &mut wanted, &mut starts);
+    if wanted.is_empty() {
         return Vec::new();
     }
-    let contains = |text: &str| !match_positions(&folded(text), &needle).is_empty();
-    let mut hits: Vec<(u8, usize)> = Vec::new();
+    // ponytail: typo budget by query length; short words a typo away from too many names. Tune if results feel noisy.
+    let max_typos = match wanted.len() {
+        0..=3 => 0,
+        4..=7 => 1,
+        _ => 2,
+    };
+    let contains = |text: &[char]| text.windows(wanted.len()).any(|w| w == wanted);
+    let mut hits: Vec<(usize, usize)> = Vec::new();
     for (i, app) in apps.iter().enumerate() {
-        let name = folded(&app.name);
-        let tier = if name == needle {
-            Some(0)
-        } else if name.starts_with(&needle) {
-            Some(1)
-        } else if contains(&app.name) || app.packages.iter().any(|p| contains(&p.name)) {
-            Some(2)
-        } else if app.keywords.iter().any(|k| word_start_match(k, &needle)) {
-            Some(3)
-        } else if word_start_match(&app.summary, &needle) {
-            Some(4)
+        squeeze_into(&app.name, &mut name, &mut starts);
+        const NONE: usize = usize::MAX;
+        let mut tier = if name == wanted {
+            0
+        } else if name.starts_with(&wanted) {
+            1
+        } else if contains(&name) {
+            2
         } else {
-            None
+            NONE
         };
-        if let Some(tier) = tier {
+        let mut typos = NONE;
+        if tier == NONE && max_typos > 0 {
+            for &at in &starts {
+                typos = typos.min(typos_from_start(&name[at..], &wanted, max_typos, &mut cells).unwrap_or(NONE));
+            }
+        }
+        for p in &app.packages {
+            squeeze_into(&p.name, &mut package, &mut package_starts);
+            if package == wanted {
+                tier = 0;
+            } else if contains(&package) {
+                tier = tier.min(2);
+            } else if max_typos > 0 {
+                typos = typos.min(typos_from_start(&package, &wanted, max_typos, &mut cells).unwrap_or(NONE));
+            }
+        }
+        if tier == NONE && app.keywords.iter().any(|k| word_start_match(k, &needle, &mut buf)) {
+            tier = 3;
+        } else if tier == NONE && word_start_match(&app.summary, &needle, &mut buf) {
+            tier = 4;
+        } else if tier == NONE && typos != NONE {
+            tier = 4 + typos;
+        }
+        if tier != NONE {
             hits.push((tier, i));
         }
     }
@@ -616,6 +691,44 @@ mod tests {
         assert_eq!(rank_search(&searchable, "browser", &scores), [2, 0]); // summary matches, more popular first
         assert_eq!(rank_search(&searchable, "internet", &scores), [2]);
         assert!(rank_search(&searchable, "  ", &scores).is_empty());
+    }
+
+    #[test]
+    fn search_forgives_typos() {
+        let repo = |name: &str| Package::new(Source::Repo, name, "extra", "1");
+        let apps = [
+            app_stream("org.mozilla.firefox", "Firefox", "", repo("firefox")),
+            app_stream("org.kde.krita", "Krita", "", repo("krita")),
+            app_stream("org.mozilla.Thunderbird", "Thunderbird", "", repo("thunderbird")),
+            app_stream("com.obsproject.Studio", "OBS Studio", "", repo("obs-studio")),
+            app_stream("org.libreoffice.LibreOffice", "LibreOffice", "", repo("libreoffice-fresh")),
+            app_stream("org.gimp.GIMP", "GNU Image Manipulation Program", "", repo("gimp")),
+            aur_app("gimp-plugin-resynthesizer", ""),
+            aur_app("gump", ""),
+            app_stream("org.videolan.VLC", "VLC", "", repo("vlc")),
+        ];
+        let scores = [0.5, 0.5, 0.5, 0.5, 0.5, 0.1, 0.6, 0.9, 0.5];
+        let first = |query: &str| rank_search(&apps, query, &scores).first().map(|&i| apps[i].name.as_str());
+        for (query, app) in [
+            ("firfox", "Firefox"),  // missing letter
+            ("firefoxx", "Firefox"), // extra letter
+            ("fitefox", "Firefox"), // wrong letter
+            ("FirFOX", "Firefox"),  // mixed case
+            ("krta", "Krita"),
+            ("thunderbrid", "Thunderbird"), // swapped letters
+            ("thnuderbrid", "Thunderbird"), // two swaps
+            ("obsstudio", "OBS Studio"),    // missing space
+            ("obs-studio", "OBS Studio"),
+            ("libre office", "LibreOffice"), // extra space
+            ("gimp", "GNU Image Manipulation Program"), // exact package name
+        ] {
+            assert_eq!(first(query), Some(app), "{query}");
+        }
+        // Exact package, then name prefix, then the more popular app a typo away.
+        let gimp: Vec<usize> = rank_search(&apps, "gimp", &scores);
+        assert_eq!(gimp[..3], [5, 6, 7]);
+        assert_eq!(first("vlx"), None); // three letters allow no typo: too many names are one away
+        assert!(rank_search(&apps, "krtaaa", &scores).is_empty()); // six letters allow one typo, not two
     }
 
     #[test]
