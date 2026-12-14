@@ -24,35 +24,55 @@ fn fail(reason: &str) -> ExitCode {
 fn main() -> ExitCode {
     // Before any thread starts: files made from here on are private
     unsafe { libc::umask(0o077) };
-    if unsafe { libc::geteuid() } != 0 {
-        return fail("must run as root, through pkexec");
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => fail(&reason),
     }
-    let Some(uid) = std::env::var("PKEXEC_UID").ok().and_then(|v| v.parse::<u32>().ok()) else {
-        return fail("PKEXEC_UID is missing: start me with pkexec");
-    };
+}
+
+/// Every check, in this order, then the service. The first check that fails ends it.
+fn run() -> Result<(), String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("must run as root, through pkexec".into());
+    }
+    let uid = std::env::var("PKEXEC_UID").ok().and_then(|v| v.parse::<u32>().ok()).ok_or("PKEXEC_UID is missing: start me with pkexec")?;
+    let (store_pid, store_exe) = verified_store(uid)?;
+    let me = std::env::current_exe().map_err(|_| "cannot find my own path")?;
+    let helper = me.with_file_name("howlstore-root");
+    prepare_run_dir()?;
+    serve(Keeper { helper, uid, store_pid, store_exe, socket: socket_path(uid), lifetime: LIFETIME })
+}
+
+/// The process that started me (pkexec hands it over as the parent): its pid and executable, when it is the installed
+/// store and runs as `uid` alone.
+fn verified_store(uid: u32) -> Result<(u32, PathBuf), String> {
     let store_pid = unsafe { libc::getppid() } as u32;
-    let Ok(exe) = fs::read_link(format!("/proc/{store_pid}/exe")) else { return fail("cannot see the process that started me") };
+    let exe = fs::read_link(format!("/proc/{store_pid}/exe")).map_err(|_| "cannot see the process that started me")?;
     let store_exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"));
     if store_exe != std::path::Path::new(STORE) {
-        return fail(&format!("started by {}, not by {STORE}", store_exe.display()));
+        return Err(format!("started by {}, not by {STORE}", store_exe.display()));
     }
     // From status, not the owner of /proc/<pid>: the store makes itself non-dumpable, which hands that folder to root
     let uids = fs::read_to_string(format!("/proc/{store_pid}/status")).ok().and_then(|s| parse_uids(&s));
     if uids != Some([uid; 4]) {
-        return fail("the process that started me belongs to another user");
+        return Err("the process that started me belongs to another user".into());
     }
-    let Ok(me) = std::env::current_exe() else { return fail("cannot find my own path") };
-    let helper = me.with_file_name("howlstore-root");
+    Ok((store_pid, store_exe))
+}
+
+/// Makes [`RUN_DIR`] if needed, refuses it unless it is a real folder only root can change, and opens it to the users.
+fn prepare_run_dir() -> Result<(), String> {
     let _ = fs::DirBuilder::new().mode(0o755).create(RUN_DIR);
-    match fs::symlink_metadata(RUN_DIR) {
-        Ok(m) if m.is_dir() && m.uid() == 0 && m.permissions().mode() & 0o022 == 0 => {}
-        _ => return fail(&format!("{RUN_DIR} must be a directory that only root can change")),
+    let root_only = fs::symlink_metadata(RUN_DIR).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.permissions().mode() & 0o022 == 0);
+    if !root_only {
+        return Err(format!("{RUN_DIR} must be a directory that only root can change"));
     }
     // The umask above made it 0700; the user must pass through it to reach their socket
-    if let Err(e) = fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o755)) {
-        return fail(&format!("cannot open {RUN_DIR} to its users: {e}"));
-    }
-    let keeper = Keeper { helper, uid, store_pid, store_exe, socket: socket_path(uid), lifetime: LIFETIME };
+    fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o755)).map_err(|e| format!("cannot open {RUN_DIR} to its users: {e}"))
+}
+
+/// Serves until the store closes my stdin or the lifetime ends.
+fn serve(keeper: Keeper) -> Result<(), String> {
     // The store sends allowances on our stdin while it wants us; closing it ("Lock now", or the store quitting) stops us
     let stop = Arc::new(AtomicBool::new(false));
     let allowed = Arc::new(Allowances::default());
@@ -63,8 +83,5 @@ fn main() -> ExitCode {
         let _ = writeln!(out, "ready {}", LIFETIME.as_secs());
         let _ = out.flush();
     });
-    match served {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e.to_string()),
-    }
+    served.map_err(|e| e.to_string())
 }
