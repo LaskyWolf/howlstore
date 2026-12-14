@@ -18,4 +18,5 @@ pub mod packages;
 pub mod queue;
 pub mod review;
 pub mod system_specs;
+pub mod update_script;
 pub mod updates;
