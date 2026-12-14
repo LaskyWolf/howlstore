@@ -325,38 +325,65 @@ mod tests {
         assert!(runs_replaced_files("7f00 r-xp 00000000 00:1b 1  /usr/bin/howl-store (deleted)\n"));
     }
 
-    /// The root helper refuses anything outside its verbs before running a single command.
-    #[test]
-    fn root_helper_refuses_odd_requests() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let bin = tempfile::tempdir().unwrap();
-        for name in ["pacman", "systemctl", "flatpak"] {
-            let path = bin.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> \"$LOG\"\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    /// The root helper from the source tree, with stand-ins for pacman, systemctl and flatpak that record their
+    /// arguments, and a folder for package files to hand it.
+    struct RootHelper {
+        bin: tempfile::TempDir,
+    }
+
+    impl RootHelper {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let helper = Self { bin: tempfile::tempdir().unwrap() };
+            for name in ["pacman", "systemctl", "flatpak"] {
+                let path = helper.bin.path().join(name);
+                fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> \"$LOG\"\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            helper
         }
-        let package = bin.path().join("foo-1-1-x86_64.pkg.tar.zst");
-        fs::write(&package, "").unwrap();
-        // install-self reads the package name from the file's .PKGINFO
-        let own = |name: &str| {
+
+        /// An empty package file, without the .PKGINFO install-self reads.
+        fn empty_package(&self) -> String {
+            let file = self.bin.path().join("foo-1-1-x86_64.pkg.tar.zst");
+            fs::write(&file, "").unwrap();
+            file.to_string_lossy().into_owned()
+        }
+
+        /// A package file whose .PKGINFO names `name`.
+        fn package(&self, name: &str) -> String {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(".PKGINFO"), format!("pkgname = {name}\n")).unwrap();
-            let file = bin.path().join(format!("{name}-1-1-x86_64.pkg.tar.zst"));
+            let file = self.bin.path().join(format!("{name}-1-1-x86_64.pkg.tar.zst"));
             assert!(Command::new("bsdtar").arg("-cf").arg(&file).arg("-C").arg(dir.path()).arg(".PKGINFO").status().unwrap().success());
             file.to_string_lossy().into_owned()
-        };
-        let (howl, other) = (own("howlstore"), own("krita"));
-        let link = bin.path().join("link-1-1-x86_64.pkg.tar.zst");
-        symlink(&package, &link).unwrap();
-        let log = bin.path().join("log");
-        let run = |args: &[&str]| {
+        }
+
+        /// The helper's exit code and the commands the stand-ins ran.
+        fn run(&self, args: &[&str]) -> (i32, String) {
+            let log = self.bin.path().join("log");
             let _ = fs::remove_file(&log);
-            let status =
-                Command::new(SOURCE_HELPER).args(args).env("PATH", format!("{}:/usr/bin:/bin", bin.path().display())).env("LOG", &log).output().unwrap().status;
+            let path = format!("{}:/usr/bin:/bin", self.bin.path().display());
+            let status = Command::new(SOURCE_HELPER).args(args).env("PATH", path).env("LOG", &log).output().unwrap().status;
             (status.code().unwrap_or(-1), fs::read_to_string(&log).unwrap_or_default())
-        };
-        let (package, link) = (package.to_str().unwrap(), link.to_str().unwrap());
-        for refused in [
+        }
+
+        fn assert_refused(&self, requests: &[Vec<&str>]) {
+            for request in requests {
+                assert_eq!(self.run(request), (2, String::new()), "{request:?}");
+            }
+        }
+    }
+
+    /// Where the helper's own copy of a file ends up: the `index`th file in a folder only it can open.
+    fn copy_of(index: usize, path: &str) -> String {
+        format!("/{index}/{}", Path::new(path).file_name().unwrap().to_string_lossy())
+    }
+
+    /// The root helper refuses anything outside its verbs before running a single command.
+    #[test]
+    fn root_helper_refuses_odd_verbs_and_names() {
+        RootHelper::new().assert_refused(&[
             vec![],
             vec!["sh", "-c", "id"],
             vec!["install", "--noconfirm"],
@@ -364,9 +391,6 @@ mod tests {
             vec!["install", "$(id)"],
             vec!["remove"],
             vec!["remove", "ok", "-Rdd"],
-            vec!["install-files", "foo-1-1-x86_64.pkg.tar.zst"],
-            vec!["install-files", link],
-            vec!["install-files", "/etc/passwd"],
             vec!["upgrade", "--overwrite=*"],
             vec!["update"],
             vec!["update", "krita", "--overwrite=*"],
@@ -374,26 +398,54 @@ mod tests {
             vec!["serve", "--anything"],
             vec!["restart", "sshd"],
             vec!["restart", "a.service;id"],
-            vec!["flatpak-files", package],
-            vec!["install-self", package],
+        ]);
+    }
+
+    #[test]
+    fn root_helper_refuses_odd_files() {
+        let helper = RootHelper::new();
+        let package = helper.empty_package();
+        let link = helper.bin.path().join("link-1-1-x86_64.pkg.tar.zst");
+        std::os::unix::fs::symlink(&package, &link).unwrap();
+        let (howl, other) = (helper.package("howlstore"), helper.package("krita"));
+        helper.assert_refused(&[
+            vec!["install-files", "foo-1-1-x86_64.pkg.tar.zst"],
+            vec!["install-files", link.to_str().unwrap()],
+            vec!["install-files", "/etc/passwd"],
+            vec!["install-files", "--deps", &package], // No main package
+            vec!["flatpak-files", &package],
+            vec!["install-self", &package],
             vec!["install-self", &other],
             vec!["install-self", &howl, &howl],
-        ] {
-            assert_eq!(run(&refused), (2, String::new()), "{refused:?}");
-        }
-        assert_eq!(run(&["install", "krita"]), (0, "pacman -S --noconfirm --needed -- krita\n".into()));
-        assert_eq!(run(&["update", "krita", "qt6-base"]), (0, "pacman -Sy --noconfirm --needed -- krita qt6-base\n".into()));
-        // The helper installs its own copy of each file, from a folder only it can open, in the order given
-        let copy_of = |path: &str| format!("/0/{}", Path::new(path).file_name().unwrap().to_string_lossy());
-        let (code, log) = run(&["install-files", "--needed", package]);
-        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --needed -- /") && log.ends_with(&format!("{}\n", copy_of(package))) && !log.contains(package));
-        let (code, log) = run(&["install-files", "--needed", &other, "--deps", package]);
+        ]);
+    }
+
+    #[test]
+    fn root_helper_installs_and_updates_named_packages() {
+        let helper = RootHelper::new();
+        assert_eq!(helper.run(&["install", "krita"]), (0, "pacman -S --noconfirm --needed -- krita\n".into()));
+        assert_eq!(helper.run(&["update", "krita", "qt6-base"]), (0, "pacman -Sy --noconfirm --needed -- krita qt6-base\n".into()));
+    }
+
+    /// The helper installs its own copy of each file, from a folder only it can open, in the order given.
+    #[test]
+    fn root_helper_installs_its_own_copies_of_files() {
+        let helper = RootHelper::new();
+        let (package, other) = (helper.empty_package(), helper.package("krita"));
+        let (code, log) = helper.run(&["install-files", "--needed", &package]);
+        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --needed -- /") && log.ends_with(&format!("{}\n", copy_of(0, &package))) && !log.contains(&package));
+        let (code, log) = helper.run(&["install-files", "--needed", &other, "--deps", &package]);
         let lines: Vec<&str> = log.lines().collect();
         assert!(code == 0 && lines.len() == 2, "{log}");
-        assert!(lines[0].starts_with("pacman -U --noconfirm --asdeps --needed -- /") && lines[0].ends_with(&format!("/1/{}", Path::new(package).file_name().unwrap().to_string_lossy())));
-        assert!(lines[1].starts_with("pacman -U --noconfirm --needed -- /") && lines[1].ends_with(&copy_of(&other)));
-        assert_eq!(run(&["install-files", "--deps", package]).0, 2); // No main package
-        let (code, log) = run(&["install-self", &howl]);
-        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --ask 4 -- /") && log.ends_with(&format!("{}\n", copy_of(&howl))) && !log.contains(&howl));
+        assert!(lines[0].starts_with("pacman -U --noconfirm --asdeps --needed -- /") && lines[0].ends_with(&copy_of(1, &package)));
+        assert!(lines[1].starts_with("pacman -U --noconfirm --needed -- /") && lines[1].ends_with(&copy_of(0, &other)));
+    }
+
+    #[test]
+    fn root_helper_installs_the_store_itself() {
+        let helper = RootHelper::new();
+        let howl = helper.package("howlstore");
+        let (code, log) = helper.run(&["install-self", &howl]);
+        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --ask 4 -- /") && log.ends_with(&format!("{}\n", copy_of(0, &howl))) && !log.contains(&howl));
     }
 }
