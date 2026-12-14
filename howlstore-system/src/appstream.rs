@@ -188,71 +188,88 @@ pub fn read_catalogue(path: &Path, icon_root: Option<PathBuf>, language: &Langua
 
 /// Writes the XML of an element's children back as text: the markup of descriptions.
 fn inner_markup<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language: &Language) -> Result<String, quick_xml::Error> {
-    let mut markup = String::new();
-    let mut depth = 0usize;
-    let mut skip_depth: Option<usize> = None; // Inside a paragraph in another language
-    let mut run = String::new(); // Text not yet added to the markup
+    let mut markup = Markup::default();
     loop {
         buf.clear();
         let event = reader.read_event_into(buf)?;
-        if !matches!(event, Event::Text(_) | Event::GeneralRef(_)) && !run.is_empty() {
-            markup.push_str(&run.split_whitespace().collect::<Vec<_>>().join(" "));
-            if run.ends_with(char::is_whitespace) && !run.trim().is_empty() {
-                markup.push(' ');
-            }
-            run.clear();
+        if !matches!(event, Event::Text(_) | Event::GeneralRef(_)) {
+            markup.end_run();
         }
         match event {
-            Event::Start(e) => {
-                depth += 1;
-                if skip_depth.is_none() && language.score(attribute(&e, b"xml:lang").as_deref()) == 0 {
-                    skip_depth = Some(depth);
-                }
-                if skip_depth.is_none() {
-                    markup.push('<');
-                    markup.push_str(&String::from_utf8_lossy(e.name().as_ref()));
-                    markup.push('>');
-                }
-            }
-            Event::Empty(e) => {
-                if skip_depth.is_none() {
-                    markup.push_str(&format!("<{}/>", String::from_utf8_lossy(e.name().as_ref())));
-                }
-            }
-            Event::End(e) => {
-                if depth == 0 {
-                    return Ok(markup.trim().to_string());
-                }
-                if skip_depth.is_none() {
-                    markup.push_str(&format!("</{}>", String::from_utf8_lossy(e.name().as_ref())));
-                }
-                if skip_depth == Some(depth) {
-                    skip_depth = None;
-                }
-                depth -= 1;
-            }
+            Event::Start(e) => markup.open(&e, language),
+            Event::Empty(e) => markup.push(&format!("<{}/>", String::from_utf8_lossy(e.name().as_ref()))),
+            Event::End(_) if markup.depth == 0 => return Ok(markup.finish()),
+            Event::End(e) => markup.close(&String::from_utf8_lossy(e.name().as_ref())),
             // Kept escaped, as the result is markup. Text and entities (`&amp;`) come as separate events, so they are
             // gathered and their whitespace squeezed when the run ends.
-            Event::Text(t) => {
-                if skip_depth.is_none() {
-                    run.push_str(&String::from_utf8_lossy(t.as_ref()));
-                }
-                continue;
-            }
-            Event::GeneralRef(r) => {
-                if skip_depth.is_none() {
-                    run.push_str(&format!("&{};", String::from_utf8_lossy(r.as_ref())));
-                }
-                continue;
-            }
-            Event::CData(t) => {
-                if skip_depth.is_none() {
-                    markup.push_str(&quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref()).as_ref()));
-                }
-            }
-            Event::Eof => return Ok(markup.trim().to_string()),
+            Event::Text(t) => markup.gather(&String::from_utf8_lossy(t.as_ref())),
+            Event::GeneralRef(r) => markup.gather(&format!("&{};", String::from_utf8_lossy(r.as_ref()))),
+            Event::CData(t) => markup.push(&quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref()).as_ref())),
+            Event::Eof => return Ok(markup.finish()),
             _ => {}
         }
+    }
+}
+
+/// The markup [`inner_markup`] writes, while it reads.
+#[derive(Default)]
+struct Markup {
+    text: String,
+    /// How many elements are open
+    depth: usize,
+    /// The depth of the paragraph in another language being skipped, if any
+    skip_depth: Option<usize>,
+    /// Text not yet added to the markup
+    run: String,
+}
+
+impl Markup {
+    fn shown(&self) -> bool {
+        self.skip_depth.is_none()
+    }
+
+    fn push(&mut self, markup: &str) {
+        if self.shown() {
+            self.text.push_str(markup);
+        }
+    }
+
+    fn gather(&mut self, text: &str) {
+        if self.shown() {
+            self.run.push_str(text);
+        }
+    }
+
+    /// Adds the gathered text with its whitespace squeezed, keeping one space before what follows.
+    fn end_run(&mut self) {
+        if self.run.is_empty() {
+            return;
+        }
+        self.text.push_str(&self.run.split_whitespace().collect::<Vec<_>>().join(" "));
+        if self.run.ends_with(char::is_whitespace) && !self.run.trim().is_empty() {
+            self.text.push(' ');
+        }
+        self.run.clear();
+    }
+
+    fn open(&mut self, element: &BytesStart, language: &Language) {
+        self.depth += 1;
+        if self.shown() && language.score(attribute(element, b"xml:lang").as_deref()) == 0 {
+            self.skip_depth = Some(self.depth);
+        }
+        self.push(&format!("<{}>", String::from_utf8_lossy(element.name().as_ref())));
+    }
+
+    fn close(&mut self, name: &str) {
+        self.push(&format!("</{name}>"));
+        if self.skip_depth == Some(self.depth) {
+            self.skip_depth = None;
+        }
+        self.depth -= 1;
+    }
+
+    fn finish(&self) -> String {
+        self.text.trim().to_string()
     }
 }
 
@@ -315,71 +332,78 @@ pub fn parse_catalogue<R: BufRead>(input: R, language: &Language) -> Result<Vec<
 }
 
 fn parse_component<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language: &Language) -> Result<Component, quick_xml::Error> {
-    let mut c = Component::default();
-    let (mut name, mut summary, mut description) = (Localised::default(), Localised::default(), Localised::default());
-    let mut keywords: Vec<(u8, String)> = Vec::new();
+    let mut draft = Draft::default();
     loop {
         buf.clear();
-        let event = reader.read_event_into(buf)?.into_owned();
-        let e = match event {
-            Event::Start(e) => e,
-            Event::End(_) | Event::Eof => break,
-            _ => continue,
-        };
-        let score = language.score(attribute(&e, b"xml:lang").as_deref());
-        match e.name().as_ref() {
-            b"id" => c.id = text_of(reader, buf)?,
-            b"name" => {
-                let value = text_of(reader, buf)?;
-                name.offer(score, value);
-            }
-            b"summary" => {
-                let value = text_of(reader, buf)?;
-                summary.offer(score, value);
-            }
-            b"description" => {
-                let value = inner_markup(reader, buf, language)?;
-                description.offer(score, value);
-            }
-            b"pkgname" => c.pkgnames.push(text_of(reader, buf)?),
-            b"bundle" => {
-                let kind = attribute(&e, b"type");
-                let value = text_of(reader, buf)?;
-                if kind.as_deref() == Some("flatpak") {
-                    c.flatpak_bundle = Some(value);
-                }
-            }
-            b"url" => {
-                let kind = attribute(&e, b"type").unwrap_or_default();
-                c.urls.push((kind, text_of(reader, buf)?));
-            }
-            b"launchable" => {
-                let kind = attribute(&e, b"type");
-                let value = text_of(reader, buf)?;
-                if kind.as_deref() == Some("desktop-id") && c.desktop_id.is_none() {
-                    c.desktop_id = Some(value);
-                }
-            }
-            b"icon" => {
-                let kind = attribute(&e, b"type").unwrap_or_default();
-                let width = attribute(&e, b"width").and_then(|w| w.parse().ok()).unwrap_or(0);
-                c.icons.push(Icon { kind, width, value: text_of(reader, buf)? });
-            }
-            b"categories" => c.categories = list(reader, buf, b"category", language)?.into_iter().map(|(_, v)| v).collect(),
-            b"keywords" => keywords.extend(list(reader, buf, b"keyword", language)?),
-            b"releases" => c.releases = releases(reader, buf, language)?,
-            b"screenshots" => c.screenshots = screenshots(reader, buf)?,
-            _ => skip(reader, buf)?,
+        match reader.read_event_into(buf)?.into_owned() {
+            Event::Start(e) => draft.read(reader, buf, &e, language)?,
+            Event::End(_) | Event::Eof => return Ok(draft.finish()),
+            _ => {}
         }
     }
-    c.name = name.value;
-    c.summary = summary.value;
-    c.description = description.value;
-    // Keywords in the user's language when there are any, otherwise the untranslated ones
-    let best = keywords.iter().map(|(score, _)| *score).max().unwrap_or(0);
-    c.keywords = keywords.into_iter().filter(|(score, _)| *score == best && best > 0).map(|(_, k)| k).collect();
-    c.releases.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
-    Ok(c)
+}
+
+/// The elements whose whole content is one text.
+const TEXT_ELEMENTS: [&[u8]; 8] = [b"id", b"name", b"summary", b"pkgname", b"bundle", b"url", b"launchable", b"icon"];
+
+/// A component while it is read: the localised fields keep the value in the best-fitting language.
+#[derive(Default)]
+struct Draft {
+    c: Component,
+    name: Localised,
+    summary: Localised,
+    description: Localised,
+    keywords: Vec<(u8, String)>,
+}
+
+impl Draft {
+    /// Reads the element whose start `e` was just read.
+    fn read<R: BufRead>(&mut self, reader: &mut Reader<R>, buf: &mut Vec<u8>, e: &BytesStart, language: &Language) -> Result<(), quick_xml::Error> {
+        let score = language.score(attribute(e, b"xml:lang").as_deref());
+        match e.name().as_ref() {
+            b"description" => self.description.offer(score, inner_markup(reader, buf, language)?),
+            b"categories" => self.c.categories = list(reader, buf, b"category", language)?.into_iter().map(|(_, v)| v).collect(),
+            b"keywords" => self.keywords.extend(list(reader, buf, b"keyword", language)?),
+            b"releases" => self.c.releases = releases(reader, buf, language)?,
+            b"screenshots" => self.c.screenshots = screenshots(reader, buf)?,
+            tag if TEXT_ELEMENTS.contains(&tag) => {
+                let value = text_of(reader, buf)?;
+                self.set_text(tag, e, score, value);
+            }
+            _ => skip(reader, buf)?,
+        }
+        Ok(())
+    }
+
+    /// Stores the text of one of the [`TEXT_ELEMENTS`].
+    fn set_text(&mut self, tag: &[u8], e: &BytesStart, score: u8, value: String) {
+        let kind = attribute(e, b"type");
+        let c = &mut self.c;
+        match tag {
+            b"id" => c.id = value,
+            b"name" => self.name.offer(score, value),
+            b"summary" => self.summary.offer(score, value),
+            b"pkgname" => c.pkgnames.push(value),
+            b"url" => c.urls.push((kind.unwrap_or_default(), value)),
+            b"bundle" if kind.as_deref() == Some("flatpak") => c.flatpak_bundle = Some(value),
+            // The first launcher only
+            b"launchable" if kind.as_deref() == Some("desktop-id") && c.desktop_id.is_none() => c.desktop_id = Some(value),
+            b"icon" => {
+                let width = attribute(e, b"width").and_then(|w| w.parse().ok()).unwrap_or(0);
+                c.icons.push(Icon { kind: kind.unwrap_or_default(), width, value });
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Component {
+        // Keywords in the user's language when there are any, otherwise the untranslated ones
+        let best = self.keywords.iter().map(|(score, _)| *score).max().unwrap_or(0);
+        let keywords = self.keywords.into_iter().filter(|(score, _)| *score == best && best > 0).map(|(_, k)| k).collect();
+        let mut c = Component { name: self.name.value, summary: self.summary.value, description: self.description.value, keywords, ..self.c };
+        c.releases.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
+        c
+    }
 }
 
 /// The children named `item` of a list element, with their language score.
@@ -408,41 +432,38 @@ fn releases<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language: &La
         buf.clear();
         match reader.read_event_into(buf)?.into_owned() {
             Event::Start(e) if e.name().as_ref() == b"release" => {
-                let mut release = Release {
-                    version: attribute(&e, b"version").unwrap_or_default(),
-                    timestamp: attribute(&e, b"timestamp")
-                        .and_then(|t| t.parse().ok())
-                        .or_else(|| attribute(&e, b"date").and_then(|d| date_seconds(&d)))
-                        .unwrap_or(0),
-                    description: String::new(),
-                };
-                let mut notes = Localised::default();
-                loop {
-                    buf.clear();
-                    match reader.read_event_into(buf)?.into_owned() {
-                        Event::Start(d) if d.name().as_ref() == b"description" => {
-                            let score = language.score(attribute(&d, b"xml:lang").as_deref());
-                            let value = inner_markup(reader, buf, language)?;
-                            notes.offer(score, value);
-                        }
-                        Event::Start(_) => skip(reader, buf)?,
-                        Event::End(_) | Event::Eof => break,
-                        _ => {}
-                    }
-                }
-                release.description = notes.value;
-                found.push(release);
+                let description = release_notes(reader, buf, language)?;
+                found.push(Release { description, ..release_attributes(&e) });
             }
-            Event::Empty(e) if e.name().as_ref() == b"release" => found.push(Release {
-                version: attribute(&e, b"version").unwrap_or_default(),
-                timestamp: attribute(&e, b"timestamp")
-                    .and_then(|t| t.parse().ok())
-                    .or_else(|| attribute(&e, b"date").and_then(|d| date_seconds(&d)))
-                    .unwrap_or(0),
-                description: String::new(),
-            }),
+            Event::Empty(e) if e.name().as_ref() == b"release" => found.push(release_attributes(&e)),
             Event::Start(_) => skip(reader, buf)?,
             Event::End(_) | Event::Eof => return Ok(found),
+            _ => {}
+        }
+    }
+}
+
+/// A release's version and time, from its "timestamp" or else its "date".
+fn release_attributes(e: &BytesStart) -> Release {
+    Release {
+        version: attribute(e, b"version").unwrap_or_default(),
+        timestamp: attribute(e, b"timestamp").and_then(|t| t.parse().ok()).or_else(|| attribute(e, b"date").and_then(|d| date_seconds(&d))).unwrap_or(0),
+        description: String::new(),
+    }
+}
+
+/// The description of the release whose start was just read, in the best-fitting language.
+fn release_notes<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language: &Language) -> Result<String, quick_xml::Error> {
+    let mut notes = Localised::default();
+    loop {
+        buf.clear();
+        match reader.read_event_into(buf)?.into_owned() {
+            Event::Start(d) if d.name().as_ref() == b"description" => {
+                let score = language.score(attribute(&d, b"xml:lang").as_deref());
+                notes.offer(score, inner_markup(reader, buf, language)?);
+            }
+            Event::Start(_) => skip(reader, buf)?,
+            Event::End(_) | Event::Eof => return Ok(notes.value),
             _ => {}
         }
     }
@@ -466,28 +487,31 @@ fn screenshots<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -> Result<
         match reader.read_event_into(buf)?.into_owned() {
             Event::Start(e) if e.name().as_ref() == b"screenshot" => {
                 let default = attribute(&e, b"type").as_deref() == Some("default");
-                let mut images = Vec::new();
-                loop {
-                    buf.clear();
-                    match reader.read_event_into(buf)?.into_owned() {
-                        Event::Start(i) if i.name().as_ref() == b"image" => {
-                            let kind = attribute(&i, b"type").unwrap_or_else(|| "source".into());
-                            let width = attribute(&i, b"width").and_then(|w| w.parse().ok()).unwrap_or(0);
-                            let height = attribute(&i, b"height").and_then(|w| w.parse().ok()).unwrap_or(0);
-                            images.push(Image { kind, width, height, url: text_of(reader, buf)? });
-                        }
-                        Event::Start(_) => skip(reader, buf)?,
-                        Event::End(_) | Event::Eof => break,
-                        _ => {}
-                    }
-                }
-                shots.push((default, images));
+                shots.push((default, images(reader, buf)?));
             }
             Event::Start(_) => skip(reader, buf)?,
             Event::End(_) | Event::Eof => {
                 shots.sort_by_key(|(default, _)| !default); // Stable: the default first, the rest in their order
                 return Ok(shots.into_iter().map(|(_, images)| images).collect());
             }
+            _ => {}
+        }
+    }
+}
+
+/// The images of the screenshot whose start was just read.
+fn images<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -> Result<Vec<Image>, quick_xml::Error> {
+    let mut images = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(buf)?.into_owned() {
+            Event::Start(i) if i.name().as_ref() == b"image" => {
+                let size = |name: &[u8]| attribute(&i, name).and_then(|w| w.parse().ok()).unwrap_or(0);
+                let kind = attribute(&i, b"type").unwrap_or_else(|| "source".into());
+                images.push(Image { kind, width: size(b"width"), height: size(b"height"), url: text_of(reader, buf)? });
+            }
+            Event::Start(_) => skip(reader, buf)?,
+            Event::End(_) | Event::Eof => return Ok(images),
             _ => {}
         }
     }
@@ -574,17 +598,21 @@ pub fn load_all(files: &[CatalogueFile], language: &Language) -> (Vec<Component>
         };
         match read_catalogue(&file.path, direct, language) {
             Ok(mut found) => {
-                if let IconLayout::ByOrigin(root) = &file.icons {
-                    for component in &mut found {
-                        component.icon_root = Some(root.join(&component.origin));
-                    }
-                }
+                set_icon_roots(&mut found, &file.icons);
                 components.extend(found);
             }
             Err(e) => problems.push(e),
         }
     }
     (components, problems)
+}
+
+/// In OS-style folders the icons are below `icons/<origin>/`, so each component's folder follows its origin.
+fn set_icon_roots(found: &mut [Component], icons: &IconLayout) {
+    let IconLayout::ByOrigin(root) = icons else { return };
+    for component in found {
+        component.icon_root = Some(root.join(&component.origin));
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +666,16 @@ mod tests {
         let en = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("en_US.UTF-8")).unwrap();
         assert_eq!((en[0].name.as_str(), en[0].keywords.as_slice()), ("Krita", ["paint".to_string()].as_slice()));
         assert_eq!(en[1].name, "Legacy");
+    }
+
+    #[test]
+    fn description_markup_keeps_the_users_language() {
+        let xml = "<description>\n  <p>One  &amp;\n two </p><p xml:lang=\"de\">Eins <em>x</em></p><p>A <em>b</em> c<![CDATA[<d>]]></p><br/>\n</description><after/>";
+        let mut reader = Reader::from_reader(xml.as_bytes());
+        let mut buf = Vec::new();
+        reader.read_event_into(&mut buf).unwrap(); // <description>
+        let markup = inner_markup(&mut reader, &mut buf, &Language::new("it_IT")).unwrap();
+        assert_eq!(markup, "<p>One &amp; two </p><p>A <em>b</em>c&lt;d&gt;</p><br/>");
     }
 
     #[test]
