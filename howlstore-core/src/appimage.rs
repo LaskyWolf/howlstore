@@ -11,22 +11,60 @@ use std::sync::LazyLock;
 /// The update information the publisher embedded in the AppImage's `.upd_info` ELF section; `None` when it has none.
 pub fn update_info_text(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
-    let mut head = [0u8; 64];
-    file.read_exact(&mut head).ok()?;
-    if &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 {
-        return None; // 64-bit, little endian only
+    let sections = Sections::read(&mut file)?;
+    let names = sections.content(&mut file, sections.names_index, 1 << 20)?;
+    let index = (0..sections.count).find(|&i| sections.name(i, &names) == Some(b".upd_info"))?;
+    let info = String::from_utf8_lossy(until_nul(&sections.content(&mut file, index, 4096)?)).trim().to_string();
+    (!info.is_empty()).then_some(info)
+}
+
+/// True for the start of a 64-bit, little endian ELF file, the only kind read here.
+pub(crate) fn is_elf64_le(head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF\x02\x01")
+}
+
+/// The little endian number of `size` bytes at `at`.
+pub(crate) fn le_number(bytes: &[u8], at: usize, size: usize) -> u64 {
+    bytes[at..at + size].iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b))
+}
+
+/// The bytes up to the first NUL, as C strings end.
+fn until_nul(bytes: &[u8]) -> &[u8] {
+    bytes.iter().position(|&b| b == 0).map_or(bytes, |end| &bytes[..end])
+}
+
+/// The section header table of an ELF file: `count` entries of `entry` bytes; `names_index` is the section holding
+/// the section names.
+struct Sections {
+    table: Vec<u8>,
+    entry: u64,
+    count: u64,
+    names_index: u64,
+}
+
+impl Sections {
+    /// `None` when the file is not a 64-bit little endian ELF file or its table looks wrong (at most 256 sections).
+    fn read(file: &mut File) -> Option<Self> {
+        let mut head = [0u8; 64];
+        file.read_exact(&mut head).ok()?;
+        if !is_elf64_le(&head) {
+            return None;
+        }
+        let (table_at, entry, count, names_index) = (le_number(&head, 0x28, 8), le_number(&head, 0x3A, 2), le_number(&head, 0x3C, 2), le_number(&head, 0x3E, 2));
+        let sound = table_at != 0 && entry >= 64 && (1..=256).contains(&count) && names_index < count;
+        if !sound {
+            return None;
+        }
+        let mut table = vec![0u8; (entry * count) as usize];
+        file.seek(SeekFrom::Start(table_at)).ok()?;
+        file.read_exact(&mut table).ok()?;
+        Some(Self { table, entry, count, names_index })
     }
-    let number = |bytes: &[u8], at: usize, size: usize| bytes[at..at + size].iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b));
-    let (table_at, entry, count, names_index) = (number(&head, 0x28, 8), number(&head, 0x3A, 2), number(&head, 0x3C, 2), number(&head, 0x3E, 2));
-    if table_at == 0 || entry < 64 || count == 0 || count > 256 || names_index >= count {
-        return None;
-    }
-    let mut table = vec![0u8; (entry * count) as usize];
-    file.seek(SeekFrom::Start(table_at)).ok()?;
-    file.read_exact(&mut table).ok()?;
-    let mut section = |index: u64, limit: u64| -> Option<Vec<u8>> {
-        let base = (index * entry) as usize;
-        let (at, size) = (number(&table, base + 0x18, 8), number(&table, base + 0x20, 8));
+
+    /// The bytes of section `index`; `None` when it is larger than `limit` or cannot be read.
+    fn content(&self, file: &mut File, index: u64, limit: u64) -> Option<Vec<u8>> {
+        let base = (index * self.entry) as usize;
+        let (at, size) = (le_number(&self.table, base + 0x18, 8), le_number(&self.table, base + 0x20, 8));
         if size > limit {
             return None;
         }
@@ -34,18 +72,13 @@ pub fn update_info_text(path: &Path) -> Option<String> {
         file.seek(SeekFrom::Start(at)).ok()?;
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
-    };
-    let names = section(names_index, 1 << 20)?;
-    let until_nul = |bytes: &[u8]| bytes.iter().position(|&b| b == 0).map_or(bytes, |end| &bytes[..end]).to_vec();
-    for i in 0..count {
-        let name_at = number(&table, (i * entry) as usize, 4) as usize;
-        if name_at >= names.len() || until_nul(&names[name_at..]) != b".upd_info" {
-            continue;
-        }
-        let info = String::from_utf8_lossy(&until_nul(&section(i, 4096)?)).trim().to_string();
-        return (!info.is_empty()).then_some(info);
     }
-    None
+
+    /// The name of section `index`, read from `names` (the names section); `None` when it points outside it.
+    fn name<'a>(&self, index: u64, names: &'a [u8]) -> Option<&'a [u8]> {
+        let name_at = le_number(&self.table, (index * self.entry) as usize, 4) as usize;
+        names.get(name_at..).map(until_nul)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +215,32 @@ mod tests {
         assert!(asset.zsync_url.ends_with(".zsync"));
         assert_eq!(asset.version, "v2.0");
         assert_eq!(pick_release_asset("{}", "*"), None);
+    }
+
+    #[test]
+    fn update_info_needs_a_sound_elf_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: Vec<u8>| {
+            let image = dir.path().join("x.AppImage");
+            std::fs::write(&image, bytes).unwrap();
+            update_info_text(&image)
+        };
+        let sound = elf_with_update_info("  zsync|https://x/y.zsync \n");
+        assert_eq!(read(sound.clone()).as_deref(), Some("zsync|https://x/y.zsync"));
+        let changed = |at: usize, byte: u8| {
+            let mut bytes = sound.clone();
+            bytes[at] = byte;
+            bytes
+        };
+        assert_eq!(read(changed(4, 1)), None, "32-bit");
+        assert_eq!(read(changed(5, 2)), None, "big endian");
+        assert_eq!(read(changed(0x3C, 0)), None, "no sections");
+        assert_eq!(read(changed(0x3E, 3)), None, "names section out of the table");
+        assert_eq!(read(changed(0x3A, 63)), None, "entries too small");
+        assert_eq!(read(elf_with_update_info("")), None, "empty");
+        let name_at = sound.windows(9).position(|w| w == b".upd_info").unwrap();
+        assert_eq!(read(changed(name_at + 8, b'x')), None, "no .upd_info section");
+        assert_eq!(read(sound[..100].to_vec()), None, "cut short");
     }
 
     #[test]
