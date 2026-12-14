@@ -48,7 +48,14 @@ void RootAgent::startSession() {
     m_answered = false;
     auto *session = new PolkitQt1::Agent::Session(m_identity, m_cookie, m_result, this);
     m_session = session;
-    // PAM may ask several things in turn (a password, then a one-time code), show text, or report errors
+    watchSession(session);
+    Q_EMIT changed();
+    session->initiate();
+}
+
+// PAM may ask several things in turn (a password, then a one-time code), show text, or report errors. Signals from a
+// session that was replaced are ignored.
+void RootAgent::watchSession(PolkitQt1::Agent::Session *session) {
     connect(session, &PolkitQt1::Agent::Session::request, this, [this, session](const QString &request, bool echo) {
         if (session != m_session) return;
         m_prompt = request.trimmed();
@@ -67,17 +74,19 @@ void RootAgent::startSession() {
         Q_EMIT changed();
     });
     connect(session, &PolkitQt1::Agent::Session::completed, this, [this, session](bool gained) {
-        if (session != m_session) return;
-        // Ended without an answer from the person (no helper, a fingerprint that timed out): stop rather than loop
-        if (gained || m_cancelled || !m_answered) {
-            finish();
-        } else {  // Wrong password: ask again with a new session, as the desktop's agent does
-            m_error = m_error.isEmpty() ? QStringLiteral("That didn't work. Try again.") : m_error;
-            startSession();
-        }
+        if (session == m_session) sessionCompleted(gained);
     });
-    Q_EMIT changed();
-    session->initiate();
+}
+
+void RootAgent::sessionCompleted(bool gained) {
+    // Ended without an answer from the person (no helper, a fingerprint that timed out): stop rather than loop
+    if (gained || m_cancelled || !m_answered) {
+        finish();
+        return;
+    }
+    // Wrong password: ask again with a new session, as the desktop's agent does
+    if (m_error.isEmpty()) m_error = QStringLiteral("That didn't work. Try again.");
+    startSession();
 }
 
 void RootAgent::respond(QObject *field) {
