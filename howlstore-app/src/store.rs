@@ -129,6 +129,48 @@ impl Default for StoreRust {
     }
 }
 
+impl StoreRust {
+    /// Starts the unlock when an operation waits for the password and none runs.
+    fn start_unlock(&mut self) {
+        if self.unlock.is_some() || !self.jobs.needs_password() {
+            return;
+        }
+        // Started by the store itself, so polkit asks the store's own agent (the password window of the job)
+        let started = if self.keeper_failed { None } else { Unlock::start(&howlstore_core::jobs::root_helper()).ok() };
+        match started {
+            Some(unlock) => self.unlock = Some(unlock),
+            None => self.jobs.release(true),
+        }
+    }
+
+    /// Applies one event of the running unlock. Returns the new `unlockedUntil` when it changes.
+    fn follow_unlock(&mut self, event: UnlockEvent) -> Option<i64> {
+        match event {
+            UnlockEvent::Ready(lasts) => {
+                let orders = self.unlock.as_ref().map(Unlock::orders);
+                self.jobs.set_unlocked(orders);
+                return Some(chrono::Utc::now().timestamp_millis() + lasts.as_millis() as i64);
+            }
+            UnlockEvent::Refused => {
+                self.unlock = None;
+                self.jobs.release(false);
+            }
+            UnlockEvent::Failed(code) => {
+                eprintln!("howl-store: the unlocked root helper ended with {code}; each step asks for the password");
+                self.unlock = None;
+                self.keeper_failed = true;
+                self.jobs.release(true);
+            }
+            UnlockEvent::Ended => {
+                self.unlock = None;
+                self.jobs.set_unlocked(None);
+                return Some(0);
+            }
+        }
+        None
+    }
+}
+
 fn activity_json(jobs: &Activity) -> String {
     let records: Vec<_> = jobs
         .records()
@@ -152,18 +194,30 @@ fn activity_json(jobs: &Activity) -> String {
     serde_json::Value::from(records).to_string()
 }
 
+fn parse_lane(lane: &str) -> Result<Lane, String> {
+    match lane {
+        "exclusive" => Ok(Lane::Exclusive),
+        "pacman" => Ok(Lane::Pacman),
+        "flatpak" => Ok(Lane::Flatpak),
+        "appimage" => Ok(Lane::AppImage),
+        other => Err(format!("Unknown lane {other}")),
+    }
+}
+
+/// pkexec of the root helper: that one step, exactly
+fn allow_helper_step(spec: &mut JobSpec) {
+    let runs_helper = spec.program.as_os_str() == "pkexec" && spec.args.first().is_some_and(|h| *h == howlstore_core::jobs::root_helper());
+    if runs_helper && spec.args.len() > 1 {
+        spec.root_steps.push(howlstore_core::keeper::Allow::Exact(spec.args[1..].to_vec()));
+    }
+}
+
 fn parse_job(lane: &str, spec: &str) -> Result<(Lane, JobSpec), String> {
-    let lane = match lane {
-        "exclusive" => Lane::Exclusive,
-        "pacman" => Lane::Pacman,
-        "flatpak" => Lane::Flatpak,
-        "appimage" => Lane::AppImage,
-        other => return Err(format!("Unknown lane {other}")),
-    };
+    let lane = parse_lane(lane)?;
     let value: serde_json::Value = serde_json::from_str(spec).map_err(|e| format!("Invalid operation: {e}"))?;
     let strings = |key: &str| -> Vec<String> { value[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect() };
     let text = |key: &str| value[key].as_str().unwrap_or("").to_string();
-    let spec = JobSpec {
+    let mut spec = JobSpec {
         title: text("title"),
         program: text("program").into(),
         args: strings("args"),
@@ -172,11 +226,7 @@ fn parse_job(lane: &str, spec: &str) -> Result<(Lane, JobSpec), String> {
         env: Vec::new(),
         root_steps: serde_json::from_value(value["rootSteps"].clone()).unwrap_or_default(),
     };
-    // pkexec of the root helper: that one step, exactly
-    let mut spec = spec;
-    if spec.program.as_os_str() == "pkexec" && spec.args.first().is_some_and(|h| *h == howlstore_core::jobs::root_helper()) && spec.args.len() > 1 {
-        spec.root_steps.push(howlstore_core::keeper::Allow::Exact(spec.args[1..].to_vec()));
-    }
+    allow_helper_step(&mut spec);
     if spec.title.is_empty() || spec.program.as_os_str().is_empty() {
         return Err("Invalid operation: title and program are needed".into());
     }
@@ -208,39 +258,15 @@ impl qobject::Store {
 
     /// Starts the unlock when an operation waits for the password, and follows it.
     fn tick_unlock(mut self: Pin<&mut Self>) {
-        let mut rust = self.as_mut().rust_mut();
-        let rust = &mut *rust;
-        if rust.unlock.is_none() && rust.jobs.needs_password() {
-            // Started by the store itself, so polkit asks the store's own agent (the password window of the job)
-            let started = if rust.keeper_failed { None } else { Unlock::start(&howlstore_core::jobs::root_helper()).ok() };
-            match started {
-                Some(unlock) => rust.unlock = Some(unlock),
-                None => rust.jobs.release(true),
-            }
-        }
-        let Some(event) = rust.unlock.as_mut().and_then(Unlock::poll) else { return };
-        match event {
-            UnlockEvent::Ready(lasts) => {
-                let orders = rust.unlock.as_ref().map(Unlock::orders);
-                rust.jobs.set_unlocked(orders);
-                let until = chrono::Utc::now().timestamp_millis() + lasts.as_millis() as i64;
-                self.as_mut().set_unlocked_until(until);
-            }
-            UnlockEvent::Refused => {
-                rust.unlock = None;
-                rust.jobs.release(false);
-            }
-            UnlockEvent::Failed(code) => {
-                eprintln!("howl-store: the unlocked root helper ended with {code}; each step asks for the password");
-                rust.unlock = None;
-                rust.keeper_failed = true;
-                rust.jobs.release(true);
-            }
-            UnlockEvent::Ended => {
-                rust.unlock = None;
-                rust.jobs.set_unlocked(None);
-                self.as_mut().set_unlocked_until(0);
-            }
+        let until = {
+            let mut rust = self.as_mut().rust_mut();
+            let rust = &mut *rust;
+            rust.start_unlock();
+            let Some(event) = rust.unlock.as_mut().and_then(Unlock::poll) else { return };
+            rust.follow_unlock(event)
+        };
+        if let Some(until) = until {
+            self.set_unlocked_until(until);
         }
     }
 
