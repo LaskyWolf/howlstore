@@ -2,8 +2,8 @@
 //! The network layer fetches each [`NEWS_SOURCES`] entry and hands the bytes to [`parse_feed`] or [`parse_cachy_blog`].
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone};
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -227,7 +227,8 @@ fn element_text(reader: &mut Reader<&[u8]>, empty: bool) -> Option<String> {
     }
     loop {
         match reader.read_event().ok()? {
-            Event::Text(t) => text += &t.unescape().ok()?,
+            Event::Text(t) => text += &t.decode().ok()?,
+            Event::GeneralRef(r) => text += &entity(&r)?,
             Event::CData(c) => text += &reader.decoder().decode(&c).ok()?,
             Event::Comment(_) | Event::PI(_) => {}
             Event::End(_) => return Some(text),
@@ -236,13 +237,18 @@ fn element_text(reader: &mut Reader<&[u8]>, empty: bool) -> Option<String> {
     }
 }
 
+/// The character an entity such as `&amp;` or `&#233;` stands for; `None` for an unknown entity.
+pub fn entity(reference: &BytesRef) -> Option<String> {
+    quick_xml::escape::unescape(&format!("&{};", reference.decode().ok()?)).ok().map(|c| c.into_owned())
+}
+
 /// Every attribute must be well formed, as Qt's reader checks them all.
 fn attributes_ok(element: &BytesStart) -> bool {
-    element.attributes().all(|a| a.is_ok_and(|a| a.unescape_value().is_ok()))
+    element.attributes().all(|a| a.is_ok_and(|a| a.normalized_value(XmlVersion::Implicit1_0).is_ok()))
 }
 
 fn attribute(element: &BytesStart, name: &str) -> String {
-    element.try_get_attribute(name).ok().flatten().and_then(|a| a.unescape_value().ok()).map(|v| v.into_owned()).unwrap_or_default()
+    element.try_get_attribute(name).ok().flatten().and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok()).map(|v| v.into_owned()).unwrap_or_default()
 }
 
 /// The summary as plain text of at most 220 UTF-16 units (Qt's string length), cut with an ellipsis.
@@ -275,7 +281,8 @@ pub fn parse_feed(xml: &[u8], source: &str, important: bool) -> Vec<NewsItem> {
                 items.extend(finish(std::mem::take(&mut item), &tags));
                 continue;
             }
-            Ok(Event::Text(t)) if t.unescape().is_err() => break,
+            Ok(Event::Text(t)) if t.decode().is_err() => break,
+            Ok(Event::GeneralRef(r)) if entity(&r).is_none() => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => continue,
         };
