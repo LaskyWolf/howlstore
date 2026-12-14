@@ -124,97 +124,120 @@ fn deb_packages(sources: &dyn Sources, files: &[&str]) -> (HashSet<String>, Owne
     (native, owners)
 }
 
-pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: &Path, home: &Path, family: Family) -> Installed {
-    let mut result = Installed::default();
-    let mut apps = imported_app_images(data_root);
+/// Installed Flatpak apps, one row each.
+fn flatpak_apps(sources: &dyn Sources, problems: &mut Vec<String>) -> Vec<App> {
     let flatpaks = sources.run("flatpak", &["list", "--app", "--columns=application,name,version,origin,installation,branch"]);
-    if flatpaks.ok() {
-        for line in flatpaks.stdout.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            if f.len() < 6 {
-                continue;
-            }
-            apps.push(App {
-                id: f[0].into(),
-                name: f[1].into(),
-                version: f[2].into(),
-                remote: f[3].into(),
-                scope: f[4].into(),
-                branch: f[5].into(),
-                source: "Flatpak".into(),
-                icon: f[0].into(),
-                ..Default::default()
-            });
-        }
-    } else {
-        result.problems.push(format!("Cannot list installed Flatpaks: {}", flatpaks.stderr.trim()));
+    if !flatpaks.ok() {
+        problems.push(format!("Cannot list installed Flatpaks: {}", flatpaks.stderr.trim()));
+        return Vec::new();
     }
-    let home_text = home.to_string_lossy();
-    let system: Vec<&str> = launchers.iter().filter(|l| !l.flatpak && !l.path.starts_with(&*home_text)).map(|l| l.path.as_str()).collect();
-    let (native, foreign, owners) = match family {
-        Family::Arch => pacman_packages(sources, &system, &mut result.problems),
+    flatpaks.stdout.lines().filter_map(flatpak_app).collect()
+}
+
+/// One `flatpak list` line: id, name, version, remote, installation, branch.
+fn flatpak_app(line: &str) -> Option<App> {
+    let f: Vec<&str> = line.split('\t').collect();
+    if f.len() < 6 {
+        return None;
+    }
+    Some(App {
+        id: f[0].into(),
+        name: f[1].into(),
+        version: f[2].into(),
+        remote: f[3].into(),
+        scope: f[4].into(),
+        branch: f[5].into(),
+        source: "Flatpak".into(),
+        icon: f[0].into(),
+        ..Default::default()
+    })
+}
+
+/// The system's packages: repository packages, foreign packages (Arch only) and the owner of each launcher in `files`.
+fn system_packages(sources: &dyn Sources, files: &[&str], family: Family, problems: &mut Vec<String>) -> (HashSet<String>, HashSet<String>, Owners) {
+    match family {
+        Family::Arch => pacman_packages(sources, files, problems),
         Family::Rpm => {
-            let (native, owners) = rpm_packages(sources, &system);
+            let (native, owners) = rpm_packages(sources, files);
             (native, HashSet::new(), owners)
         }
         Family::Deb => {
-            let (native, owners) = deb_packages(sources, &system);
+            let (native, owners) = deb_packages(sources, files);
             (native, HashSet::new(), owners)
         }
         Family::Other => Default::default(),
-    };
-    result.native = native;
+    }
+}
+
+/// Copies a Flatpak launcher's comment, path and icon onto its installed app.
+fn describe_flatpak(apps: &mut [App], launcher: &Launcher) {
+    for app in apps.iter_mut().filter(|a| a.source == "Flatpak" && a.id == launcher.id) {
+        app.summary = launcher.comment.clone();
+        app.launcher = launcher.path.clone();
+        app.icon = icon_or(launcher, &app.id);
+    }
+}
+
+/// A launcher no package owns: an AppImage or something installed by hand.
+fn loose_app(launcher: &Launcher, home_text: &str) -> App {
+    let appimage = launcher.exec.to_lowercase().contains(".appimage");
+    let path = if appimage { launcher_program(&launcher.exec) } else { String::new() };
+    App {
+        id: launcher.id.clone(),
+        name: launcher.name.clone(),
+        summary: launcher.comment.clone(),
+        scope: if launcher.path.starts_with(home_text) { "user" } else { "system" }.into(),
+        launcher: launcher.path.clone(),
+        icon: icon_or(launcher, "application-x-executable"),
+        source: if appimage { "AppImage" } else { "Other" }.into(),
+        remote: if appimage { update_source(Path::new(&path)) } else { String::new() },
+        path,
+        ..Default::default()
+    }
+}
+
+/// One row for a package: a single launcher gives its name and comment, several give the package name.
+fn package_app(package: &str, group: &[&Launcher], owners: &Owners, foreign: &HashSet<String>) -> App {
+    let first = group[0];
+    let single = group.len() == 1;
+    App {
+        id: package.into(),
+        version: owners[&first.path].1.clone(),
+        scope: "system".into(),
+        source: if foreign.contains(package) { "AUR / local" } else { "Arch" }.into(), // "Arch": the system's repositories
+        name: if single { first.name.clone() } else { package.into() },
+        summary: if single { first.comment.clone() } else { String::new() },
+        icon: icon_or(first, "package-x-generic"),
+        launcher: first.path.clone(),
+        ..Default::default()
+    }
+}
+
+pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: &Path, home: &Path, family: Family) -> Installed {
+    let mut problems = Vec::new();
+    let mut apps = imported_app_images(data_root);
+    apps.extend(flatpak_apps(sources, &mut problems));
+    let home_text = home.to_string_lossy();
+    let system: Vec<&str> = launchers.iter().filter(|l| !l.flatpak && !l.path.starts_with(&*home_text)).map(|l| l.path.as_str()).collect();
+    let (native, foreign, owners) = system_packages(sources, &system, family, &mut problems);
     // Like the menu: one row per application. A package with several launchers gets one row under its own name.
     let mut by_package: BTreeMap<&str, Vec<&Launcher>> = BTreeMap::new();
     for launcher in launchers {
         if launcher.flatpak {
-            for app in apps.iter_mut().filter(|a| a.source == "Flatpak" && a.id == launcher.id) {
-                app.summary = launcher.comment.clone();
-                app.launcher = launcher.path.clone();
-                app.icon = icon_or(launcher, &app.id);
-            }
+            describe_flatpak(&mut apps, launcher);
             continue;
         }
         if launcher.id.starts_with("howl-store-") {
             continue; // Our own AppImage launchers; the imported list covers them
         }
-        if let Some((package, _)) = owners.get(&launcher.path) {
-            by_package.entry(package.as_str()).or_default().push(launcher);
-            continue;
+        match owners.get(&launcher.path) {
+            Some((package, _)) => by_package.entry(package.as_str()).or_default().push(launcher),
+            None => apps.push(loose_app(launcher, &home_text)),
         }
-        let appimage = launcher.exec.to_lowercase().contains(".appimage");
-        let path = if appimage { launcher_program(&launcher.exec) } else { String::new() };
-        apps.push(App {
-            id: launcher.id.clone(),
-            name: launcher.name.clone(),
-            summary: launcher.comment.clone(),
-            scope: if launcher.path.starts_with(&*home_text) { "user" } else { "system" }.into(),
-            launcher: launcher.path.clone(),
-            icon: icon_or(launcher, "application-x-executable"),
-            source: if appimage { "AppImage" } else { "Other" }.into(),
-            remote: if appimage { update_source(Path::new(&path)) } else { String::new() },
-            path,
-            ..Default::default()
-        });
     }
-    for (package, group) in by_package {
-        let first = group[0];
-        let single = group.len() == 1;
-        apps.push(App {
-            id: package.into(),
-            version: owners[&first.path].1.clone(),
-            scope: "system".into(),
-            source: if foreign.contains(package) { "AUR / local" } else { "Arch" }.into(), // "Arch": the system's repositories
-            name: if single { first.name.clone() } else { package.into() },
-            summary: if single { first.comment.clone() } else { String::new() },
-            icon: icon_or(first, "package-x-generic"),
-            launcher: first.path.clone(),
-            ..Default::default()
-        });
-    }
+    apps.extend(by_package.iter().map(|(package, group)| package_app(package, group, &owners, &foreign)));
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
-    result.apps = apps;
-    result
+    Installed { apps, native, problems }
 }
 
 /// Reads the real system.
@@ -227,41 +250,62 @@ pub fn load(sources: &dyn Sources, language: &str) -> Installed {
 /// A summary and a website for an app installed outside the catalogue: the package
 /// database for Arch and AUR packages, else DuckDuckGo's abstract when it is about this name. `None` when nothing is found.
 pub fn about_installed(sources: &dyn Sources, id: &str, name: &str, source: &str, family: Family) -> Option<(String, String)> {
-    if (source == "Arch" || source == "AUR / local") && family != Family::Arch && valid_name(id) {
-        let out = match family {
-            Family::Rpm => sources.run("rpm", &["-q", "--qf", "%{SUMMARY}\n%{URL}\n", "--", id]),
-            Family::Deb => sources.run("dpkg-query", &["-W", "-f", "${Description}\n${Homepage}\n", "--", id]),
-            _ => crate::command::Output { code: -1, stdout: String::new(), stderr: String::new() },
-        };
-        let mut lines = out.stdout.lines();
-        let (description, url) = (lines.next().unwrap_or_default().trim(), lines.last().unwrap_or_default().trim());
-        if out.code == 0 && !description.is_empty() {
-            return Some((description.to_string(), if url.starts_with("http") { url.to_string() } else { String::new() }));
-        }
-    } else if source == "Arch" || source == "AUR / local" {
-        let out = sources.run("pacman", &["-Qi", id]);
-        let field =
-            |key: &str| out.stdout.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_once(':')).map_or(String::new(), |(_, v)| v.trim().to_string());
-        let description = field("Description");
-        if out.code == 0 && !description.is_empty() && description != "None" {
-            return Some((description, field("URL")));
-        }
+    let packaged = source == "Arch" || source == "AUR / local";
+    let from_package = if !packaged {
+        None
+    } else if family != Family::Arch && valid_name(id) {
+        about_rpm_or_deb_package(sources, id, family)
+    } else {
+        about_pacman_package(sources, id)
+    };
+    from_package.or_else(|| about_on_the_web(sources, name))
+}
+
+/// pacman's description and URL of an installed package.
+fn about_pacman_package(sources: &dyn Sources, id: &str) -> Option<(String, String)> {
+    let out = sources.run("pacman", &["-Qi", id]);
+    let field = |key: &str| out.stdout.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_once(':')).map_or(String::new(), |(_, v)| v.trim().to_string());
+    let description = field("Description");
+    if out.code != 0 || description.is_empty() || description == "None" {
+        return None;
     }
+    Some((description, field("URL")))
+}
+
+/// rpm's or dpkg's summary and homepage of an installed package: the first output line and the last.
+fn about_rpm_or_deb_package(sources: &dyn Sources, id: &str, family: Family) -> Option<(String, String)> {
+    let out = match family {
+        Family::Rpm => sources.run("rpm", &["-q", "--qf", "%{SUMMARY}\n%{URL}\n", "--", id]),
+        Family::Deb => sources.run("dpkg-query", &["-W", "-f", "${Description}\n${Homepage}\n", "--", id]),
+        _ => return None,
+    };
+    let mut lines = out.stdout.lines();
+    let (description, url) = (lines.next().unwrap_or_default().trim(), lines.last().unwrap_or_default().trim());
+    if out.code != 0 || description.is_empty() {
+        return None;
+    }
+    Some((description.to_string(), if url.starts_with("http") { url.to_string() } else { String::new() }))
+}
+
+/// DuckDuckGo's abstract and its address, only when the answer is about this name.
+fn about_on_the_web(sources: &dyn Sources, name: &str) -> Option<(String, String)> {
     let url = format!("https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1", crate::aur_remote::encode(name));
     let answer: serde_json::Value = serde_json::from_slice(&sources.get(&url, 0).ok()?).ok()?;
     let (heading, text) = (answer["Heading"].as_str().unwrap_or(""), answer["AbstractText"].as_str().unwrap_or(""));
     let (heading_low, name_low) = (heading.to_lowercase(), name.to_lowercase());
-    // Only an answer about this name
     if text.is_empty() || !(heading_low.contains(&name_low) || name_low.contains(&heading_low)) {
         return None;
     }
-    let summary = if text.chars().count() > 260 {
-        let cut: String = text.chars().take(260).collect();
-        format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head))
-    } else {
-        text.to_string()
-    };
-    Some((summary, answer["AbstractURL"].as_str().unwrap_or("").to_string()))
+    Some((shorten(text, 260), answer["AbstractURL"].as_str().unwrap_or("").to_string()))
+}
+
+/// `text` cut after the last whole word within `max` characters, plus "…", when it is longer than that.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head))
 }
 
 #[cfg(test)]
@@ -349,6 +393,34 @@ mod tests {
         let long = format!(r#"{{"Heading":"Foo Bar","AbstractText":"{}"}}"#, "word ".repeat(80));
         let (summary, _) = about_installed(&About("", Box::leak(long.into_boxed_str())), "foo", "Foo Bar", "Other", Family::Arch).unwrap();
         assert!(summary.ends_with("word…") && summary.chars().count() <= 261, "{summary}");
+    }
+
+    /// rpm and dpkg describe gimp; flatpak fails
+    struct Described;
+
+    impl Sources for Described {
+        fn run(&self, program: &str, _: &[&str]) -> Output {
+            let (code, stdout) = match program {
+                "rpm" => (0, "GNU Image Manipulation Program\nhttps://gimp.org\n"),
+                "dpkg-query" => (0, "GNU Image Manipulation Program\nnot an address\n"),
+                _ => (1, ""),
+            };
+            Output { code, stdout: stdout.into(), stderr: "down".into() }
+        }
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>, String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn about_installed_asks_rpm_or_dpkg_elsewhere() {
+        let gimp = "GNU Image Manipulation Program".to_string();
+        assert_eq!(about_installed(&Described, "gimp", "GIMP", "Arch", Family::Rpm), Some((gimp.clone(), "https://gimp.org".into())));
+        assert_eq!(about_installed(&Described, "gimp", "GIMP", "AUR / local", Family::Deb), Some((gimp, String::new())));
+        assert_eq!(about_installed(&Described, "gimp", "GIMP", "Arch", Family::Other), None);
+        assert_eq!(about_installed(&Described, "gimp", "GIMP", "Flatpak", Family::Rpm), None, "only packages are looked up");
+        let installed = load_installed(&Described, &[], Path::new("/nonexistent"), Path::new("/home/me"), Family::Other);
+        assert_eq!(installed.problems, ["Cannot list installed Flatpaks: down"]);
     }
 
     fn launcher(id: &str, path: &str, exec: &str, flatpak: bool) -> Launcher {
