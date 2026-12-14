@@ -33,7 +33,8 @@ fn job(lane: &str, title: &str, program: &str, args: Vec<String>, steps: Vec<Str
 
 /// Rows of the Updates page. Apps: Flatpaks, AppImages, the store, and Arch packages that have a menu entry; everything
 /// else is a system package. `action`: "update" (a button of its own; an Arch package may bring others along, see
-/// `update_together`), "system" (only System Update updates it, the button is shown disabled) or "none".
+/// `update_together`, and an AUR package is reviewed before it is built), "system" (only System Update updates it, the
+/// button is shown disabled) or "none".
 pub fn update_rows(entries: &[UpdateEntry], installed: &[InstalledApp], family: Family) -> Vec<Value> {
     let mut rows: Vec<Value> = entries.iter().map(|entry| update_row(entry, installed, family)).collect();
     rows.sort_by_key(|row| row["group"] != "Apps"); // Stable: each group keeps the order of the check
@@ -81,9 +82,10 @@ fn row_version(entry: &UpdateEntry) -> String {
     format!("{from}&nbsp;&nbsp;→&nbsp;&nbsp;{to}")
 }
 
-/// See [`update_rows`]: on Arch a repository package updates on its own; elsewhere PackageKit updates everything at once.
+/// See [`update_rows`]: on Arch a repository or AUR package updates on its own; elsewhere PackageKit updates everything
+/// at once.
 fn row_action(entry: &UpdateEntry, own: bool, app_package: bool, family: Family) -> &'static str {
-    if own || (entry.source == "Arch" && family == Family::Arch) {
+    if own || (family == Family::Arch && matches!(entry.source.as_str(), "Arch" | "AUR")) {
         "update"
     } else if app_package {
         "system"
@@ -341,7 +343,7 @@ mod tests {
                 ("abc", "Apps", "update"),
                 ("howlstore", "Apps", "update"),
                 ("linux", "System packages", "update"),
-                ("paru", "System packages", "none"),
+                ("paru", "System packages", "update"),
             ]
         );
         assert_eq!((rows[0]["icon"].as_str().unwrap(), rows[1]["icon"].as_str().unwrap()), ("dolphin-icon", "org.kde.krita-icon"));

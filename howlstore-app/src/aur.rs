@@ -339,7 +339,7 @@ fn build_spec(plan: &Plan) -> Result<serde_json::Value, (String, String)> {
     args.push(chroot.to_string_lossy().into_owned());
     args.extend(items);
     Ok(json!({
-        "title": if plan.update { "Update AUR packages".to_string() } else { format!("Install {} from the AUR", plan.title) },
+        "title": if plan.update && plan.roots.len() == 1 { format!("Update {}", plan.roots[0]) } else if plan.update { "Update AUR packages".to_string() } else { format!("Install {} from the AUR", plan.title) },
         "program": "bash",
         "args": args,
         "cwd": root_dir,
