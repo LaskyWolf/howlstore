@@ -290,6 +290,22 @@ int run_shell(rust::Str url, rust::Str link) {
     return app.exec();
 }
 
+// The tray tooltip for the number of updates the check printed.
+static QString updateCountText(int count) {
+    if (count == 0) return "HowlStore: up to date";
+    if (count == 1) return "HowlStore: 1 update available";
+    return QString("HowlStore: %1 updates available").arg(count);
+}
+
+// Restarts `settle` whenever pacman's database folder or the file Flatpak touches after each change (system and user
+// installs) changes.
+static void watchInstalledPackages(QFileSystemWatcher &installed, QTimer &settle) {
+    for (const QString &path : {QString("/var/lib/pacman/local"), QString("/var/lib/flatpak/.changed"), QDir::homePath() + "/.local/share/flatpak/.changed"})
+        if (QFile::exists(path)) installed.addPath(path);
+    QObject::connect(&installed, &QFileSystemWatcher::directoryChanged, [&settle] { settle.start(); });
+    QObject::connect(&installed, &QFileSystemWatcher::fileChanged, [&settle] { settle.start(); });
+}
+
 // `howl-store --tray`, started at login: the store's line icon in the system tray. Every 6 hours, and when pacman or
 // Flatpak change the installed packages, it runs `program --check-updates` at the lowest priority. That check prints the
 // number of updates first, then notifies. A click on the icon opens the Updates page.
@@ -320,9 +336,7 @@ int run_tray(rust::Str program_path) {
     QObject::connect(&check, &QProcess::readyReadStandardOutput, [&] {
         if (counted || !check.canReadLine()) return;
         counted = true;
-        const int count = check.readLine().trimmed().toInt();
-        tray.setToolTip(count == 0 ? "HowlStore: up to date" : count == 1 ? "HowlStore: 1 update available"
-                                                                          : QString("HowlStore: %1 updates available").arg(count));
+        tray.setToolTip(updateCountText(check.readLine().trimmed().toInt()));
     });
     QObject::connect(&check, &QProcess::finished, [&] { if (!counted) tray.setToolTip("HowlStore: couldn't check for updates"); });
 
@@ -347,10 +361,6 @@ int run_tray(rust::Str program_path) {
     settle.setInterval(2 * 60 * 1000);
     QObject::connect(&settle, &QTimer::timeout, start);
     QFileSystemWatcher installed;
-    // pacman's database folder, and the file Flatpak touches after each change (system and user installs)
-    for (const QString &path : {QString("/var/lib/pacman/local"), QString("/var/lib/flatpak/.changed"), QDir::homePath() + "/.local/share/flatpak/.changed"})
-        if (QFile::exists(path)) installed.addPath(path);
-    QObject::connect(&installed, &QFileSystemWatcher::directoryChanged, [&settle] { settle.start(); });
-    QObject::connect(&installed, &QFileSystemWatcher::fileChanged, [&settle] { settle.start(); });
+    watchInstalledPackages(installed, settle);
     return app.exec();
 }
