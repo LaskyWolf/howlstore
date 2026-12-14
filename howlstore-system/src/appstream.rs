@@ -153,8 +153,7 @@ impl Language {
 }
 
 fn attribute(element: &BytesStart, name: &[u8]) -> Option<String> {
-    // No duplicate-name check: it takes quadratic time on a tag with many attributes (RUSTSEC-2026-0194)
-    element.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.unescape_value().ok()).map(|v| v.into_owned())
+    element.attributes().flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()).map(|v| v.into_owned())
 }
 
 /// A localised value: the best-scoring candidate wins, the first one on a tie.
@@ -192,9 +191,18 @@ fn inner_markup<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language:
     let mut markup = String::new();
     let mut depth = 0usize;
     let mut skip_depth: Option<usize> = None; // Inside a paragraph in another language
+    let mut run = String::new(); // Text not yet added to the markup
     loop {
         buf.clear();
-        match reader.read_event_into(buf)? {
+        let event = reader.read_event_into(buf)?;
+        if !matches!(event, Event::Text(_) | Event::GeneralRef(_)) && !run.is_empty() {
+            markup.push_str(&run.split_whitespace().collect::<Vec<_>>().join(" "));
+            if run.ends_with(char::is_whitespace) && !run.trim().is_empty() {
+                markup.push(' ');
+            }
+            run.clear();
+        }
+        match event {
             Event::Start(e) => {
                 depth += 1;
                 if skip_depth.is_none() && language.score(attribute(&e, b"xml:lang").as_deref()) == 0 {
@@ -223,15 +231,19 @@ fn inner_markup<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language:
                 }
                 depth -= 1;
             }
+            // Kept escaped, as the result is markup. Text and entities (`&amp;`) come as separate events, so they are
+            // gathered and their whitespace squeezed when the run ends.
             Event::Text(t) => {
                 if skip_depth.is_none() {
-                    // Kept escaped: the result is markup
-                    let raw = String::from_utf8_lossy(t.as_ref()).into_owned();
-                    markup.push_str(&raw.split_whitespace().collect::<Vec<_>>().join(" "));
-                    if raw.ends_with(char::is_whitespace) && !raw.trim().is_empty() {
-                        markup.push(' ');
-                    }
+                    run.push_str(&String::from_utf8_lossy(t.as_ref()));
                 }
+                continue;
+            }
+            Event::GeneralRef(r) => {
+                if skip_depth.is_none() {
+                    run.push_str(&format!("&{};", String::from_utf8_lossy(r.as_ref())));
+                }
+                continue;
             }
             Event::CData(t) => {
                 if skip_depth.is_none() {
@@ -253,7 +265,8 @@ fn text_of<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -> Result<Stri
             Event::Start(_) => depth += 1,
             Event::End(_) if depth == 0 => return Ok(text.trim().to_string()),
             Event::End(_) => depth -= 1,
-            Event::Text(t) => text.push_str(&t.unescape().map(|t| t.into_owned()).unwrap_or_default()),
+            Event::Text(t) => text.push_str(&t.decode().unwrap_or_default()),
+            Event::GeneralRef(r) => text.push_str(&howlstore_core::news::entity(&r).unwrap_or_default()),
             Event::CData(t) => text.push_str(&String::from_utf8_lossy(t.as_ref())),
             Event::Eof => return Ok(text.trim().to_string()),
             _ => {}
