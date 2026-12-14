@@ -203,12 +203,15 @@ Item {
                                         Layout.minimumHeight: 34
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         ToolTip.visible: hovered && row.modelData.action === "system"
-                                        ToolTip.text: SystemInfo.arch ? "AUR packages update with System Update, where each recipe is reviewed before it is built."
-                                            : "System packages update together with System Update."
+                                        ToolTip.text: "System packages update together with System Update."
                                         onClicked: {
                                             if (row.modelData.source === "Arch") {
                                                 page.planning = row.modelData.id
                                                 page.updates.planArchUpdate(row.modelData.id)
+                                                return
+                                            }
+                                            if (row.modelData.source === "AUR") {  // Reviewed first, like an install
+                                                page.window.aurReview.startUpdates(JSON.stringify([row.modelData.id]), false)
                                                 return
                                             }
                                             const op = page.updates.updateOneJob(row.modelData.id, row.modelData.source)

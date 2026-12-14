@@ -3,7 +3,7 @@
 # woofstore-*.pkg.tar.* file it builds, and HowlStore then swaps that package for howlstore on its own.
 pkgbase=howlstore
 pkgname=(howlstore woofstore)
-pkgver=2.1.1
+pkgver=2.1.2
 pkgrel=1
 pkgdesc="Software store and system updater for CachyOS and Arch: Flathub, pacman repositories, AUR and AppImages"
 arch=(x86_64)
