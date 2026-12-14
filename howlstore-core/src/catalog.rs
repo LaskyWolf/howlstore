@@ -470,7 +470,7 @@ fn typos_from_start(text: &[char], query: &[char], max: usize, cells: &mut Vec<u
         for j in 1..w {
             let wrong = usize::from(text[i - 1] != query[j - 1]);
             let mut typos = (cells[up + j] + 1).min(cells[row + j - 1] + 1).min(cells[up + j - 1] + wrong);
-            if i > 1 && j > 1 && text[i - 1] == query[j - 2] && text[i - 2] == query[j - 1] {
+            if swapped(text, query, i, j) {
                 typos = typos.min(cells[up2 + j - 2] + 1);
             }
             cells[row + j] = typos;
@@ -484,65 +484,115 @@ fn typos_from_start(text: &[char], query: &[char], max: usize, cells: &mut Vec<u
     (best <= max).then_some(best)
 }
 
+/// True when the last two letters of text[..i] are the last two of query[..j] the other way round: "ir" for "ri".
+fn swapped(text: &[char], query: &[char], i: usize, j: usize) -> bool {
+    i > 1 && j > 1 && text[i - 1] == query[j - 2] && text[i - 2] == query[j - 1]
+}
+
+/// Tier or typo count meaning "no match".
+const NO_MATCH: usize = usize::MAX;
+
+/// One search query and the scratch space reused for every entry: no allocation per entry keeps a search over the AUR
+/// fast.
+struct Search {
+    /// The query folded, for word starts in keywords and summaries
+    needle: Vec<char>,
+    /// The query squeezed, for names and packages
+    wanted: Vec<char>,
+    max_typos: usize,
+    name: Vec<char>,
+    starts: Vec<usize>,
+    package: Vec<char>,
+    package_starts: Vec<usize>,
+    buf: Vec<char>,
+    cells: Vec<usize>,
+}
+
+impl Search {
+    /// `None` when the query has nothing to look for.
+    fn new(query: &str) -> Option<Self> {
+        let mut wanted = Vec::new();
+        let mut starts = Vec::new();
+        squeeze_into(query, &mut wanted, &mut starts);
+        if wanted.is_empty() {
+            return None;
+        }
+        // ponytail: typo budget by query length; short words a typo away from too many names. Tune if results feel noisy.
+        let max_typos = match wanted.len() {
+            0..=3 => 0,
+            4..=7 => 1,
+            _ => 2,
+        };
+        let (name, package, package_starts, buf, cells) = Default::default();
+        Some(Search { needle: folded(query.trim()), wanted, max_typos, name, starts, package, package_starts, buf, cells })
+    }
+
+    /// 0 for the query itself, 1 when text starts with it, 2 when text contains it, else [`NO_MATCH`].
+    fn closeness(&self, text: &[char]) -> usize {
+        if text == self.wanted {
+            0
+        } else if text.starts_with(&self.wanted) {
+            1
+        } else if text.windows(self.wanted.len()).any(|w| w == self.wanted) {
+            2
+        } else {
+            NO_MATCH
+        }
+    }
+
+    /// The tier of the entry: see [`rank_search`]. `None` when it does not match.
+    fn tier(&mut self, app: &CatalogApp) -> Option<usize> {
+        let (tier, typos) = self.name_tier(&app.name);
+        let (tier, typos) = self.package_tier(&app.packages, tier, typos);
+        if tier != NO_MATCH {
+            return Some(tier);
+        }
+        if app.keywords.iter().any(|k| word_start_match(k, &self.needle, &mut self.buf)) {
+            return Some(3);
+        }
+        if word_start_match(&app.summary, &self.needle, &mut self.buf) {
+            return Some(4);
+        }
+        (typos != NO_MATCH).then(|| 4 + typos)
+    }
+
+    /// The tier the display name gives, and its typos from the query when it does not match at all.
+    fn name_tier(&mut self, name: &str) -> (usize, usize) {
+        squeeze_into(name, &mut self.name, &mut self.starts);
+        let tier = self.closeness(&self.name);
+        if tier != NO_MATCH || self.max_typos == 0 {
+            return (tier, NO_MATCH);
+        }
+        let mut typos = NO_MATCH;
+        for &at in &self.starts {
+            typos = typos.min(typos_from_start(&self.name[at..], &self.wanted, self.max_typos, &mut self.cells).unwrap_or(NO_MATCH));
+        }
+        (tier, typos)
+    }
+
+    /// `tier` and `typos` improved by the package names: an exact package is tier 0, one containing the query tier 2.
+    fn package_tier(&mut self, packages: &[Package], mut tier: usize, mut typos: usize) -> (usize, usize) {
+        for p in packages {
+            squeeze_into(&p.name, &mut self.package, &mut self.package_starts);
+            match self.closeness(&self.package) {
+                0 => tier = 0,
+                NO_MATCH if self.max_typos > 0 => {
+                    typos = typos.min(typos_from_start(&self.package, &self.wanted, self.max_typos, &mut self.cells).unwrap_or(NO_MATCH));
+                }
+                NO_MATCH => {}
+                _ => tier = tier.min(2),
+            }
+        }
+        (tier, typos)
+    }
+}
+
 /// Indexes of entries matching query, best first: exact name or package, name prefix, name or package containing it,
 /// a word in keywords or summary, then a name or package a typo or two away. Names ignore case, spaces and dashes.
 /// Within a tier the higher score comes first.
 pub fn rank_search(apps: &[CatalogApp], query: &str, scores: &[f64]) -> Vec<usize> {
-    let needle = folded(query.trim());
-    // Scratch space reused for every entry: no allocation per entry keeps a search over the AUR fast.
-    let (mut wanted, mut name, mut package, mut buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut starts, mut package_starts, mut cells) = (Vec::new(), Vec::new(), Vec::new());
-    squeeze_into(query, &mut wanted, &mut starts);
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    // ponytail: typo budget by query length; short words a typo away from too many names. Tune if results feel noisy.
-    let max_typos = match wanted.len() {
-        0..=3 => 0,
-        4..=7 => 1,
-        _ => 2,
-    };
-    let contains = |text: &[char]| text.windows(wanted.len()).any(|w| w == wanted);
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    for (i, app) in apps.iter().enumerate() {
-        squeeze_into(&app.name, &mut name, &mut starts);
-        const NONE: usize = usize::MAX;
-        let mut tier = if name == wanted {
-            0
-        } else if name.starts_with(&wanted) {
-            1
-        } else if contains(&name) {
-            2
-        } else {
-            NONE
-        };
-        let mut typos = NONE;
-        if tier == NONE && max_typos > 0 {
-            for &at in &starts {
-                typos = typos.min(typos_from_start(&name[at..], &wanted, max_typos, &mut cells).unwrap_or(NONE));
-            }
-        }
-        for p in &app.packages {
-            squeeze_into(&p.name, &mut package, &mut package_starts);
-            if package == wanted {
-                tier = 0;
-            } else if contains(&package) {
-                tier = tier.min(2);
-            } else if max_typos > 0 {
-                typos = typos.min(typos_from_start(&package, &wanted, max_typos, &mut cells).unwrap_or(NONE));
-            }
-        }
-        if tier == NONE && app.keywords.iter().any(|k| word_start_match(k, &needle, &mut buf)) {
-            tier = 3;
-        } else if tier == NONE && word_start_match(&app.summary, &needle, &mut buf) {
-            tier = 4;
-        } else if tier == NONE && typos != NONE {
-            tier = 4 + typos;
-        }
-        if tier != NONE {
-            hits.push((tier, i));
-        }
-    }
+    let Some(mut search) = Search::new(query) else { return Vec::new() };
+    let mut hits: Vec<(usize, usize)> = apps.iter().enumerate().filter_map(|(i, app)| search.tier(app).map(|tier| (tier, i))).collect();
     let score = |i: usize| scores.get(i).copied().unwrap_or(0.0);
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| score(b.1).partial_cmp(&score(a.1)).unwrap_or(std::cmp::Ordering::Equal)));
     hits.into_iter().map(|(_, i)| i).collect()
@@ -625,15 +675,16 @@ mod tests {
         assert_eq!(gunzip(b"not gzip"), None);
         let aur = parse_aur_dump(&json).unwrap();
         assert_eq!(aur.len(), 2);
-        assert!(aur[0].name == "woof" && aur[0].detailed() && aur[0].url == "https://w.example" && aur[0].popularity == 0.5);
-        assert!(aur[1].name == "quiet" && !aur[1].detailed() && aur[1].description.is_empty() && aur[1].version == "2-1");
+        let woof = &aur[0];
+        assert_eq!((woof.name.as_str(), woof.detailed(), woof.url.as_str(), woof.popularity), ("woof", true, "https://w.example", 0.5));
+        let quiet = &aur[1];
+        assert_eq!((quiet.name.as_str(), quiet.detailed(), quiet.description.as_str(), quiet.version.as_str()), ("quiet", false, "", "2-1"));
         assert_eq!(parse_aur_dump(b"{}"), None);
 
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("aur.bin");
         assert!(write_aur_cache(&cache, &aur));
         let reloaded = read_aur_cache(&cache).unwrap();
-        assert!(reloaded.len() == 2 && reloaded[0].url == aur[0].url && reloaded[1].votes == 0);
         assert_eq!(reloaded, aur);
         std::fs::write(&cache, "old format").unwrap();
         assert_eq!(read_aur_cache(&cache), None);
@@ -717,18 +768,18 @@ mod tests {
         let scores = [0.5, 0.5, 0.5, 0.5, 0.5, 0.1, 0.6, 0.9, 0.5, 0.5, 0.8];
         let first = |query: &str| rank_search(&apps, query, &scores).first().map(|&i| apps[i].name.as_str());
         for (query, app) in [
-            ("firfox", "Firefox"),  // missing letter
+            ("firfox", "Firefox"),   // missing letter
             ("firefoxx", "Firefox"), // extra letter
-            ("fitefox", "Firefox"), // wrong letter
-            ("FirFOX", "Firefox"),  // mixed case
+            ("fitefox", "Firefox"),  // wrong letter
+            ("FirFOX", "Firefox"),   // mixed case
             ("krta", "Krita"),
             ("thunderbrid", "Thunderbird"), // swapped letters
             ("thnuderbrid", "Thunderbird"), // two swaps
             ("obsstudio", "OBS Studio"),    // missing space
             ("obs-studio", "OBS Studio"),
-            ("libre office", "LibreOffice"), // extra space
+            ("libre office", "LibreOffice"),            // extra space
             ("gimp", "GNU Image Manipulation Program"), // exact package name
-            ("diiscordd", "Discord"),                    // doubled letters count once, so this is exact
+            ("diiscordd", "Discord"),                   // doubled letters count once, so this is exact
             ("diiiiscorrrd", "Discord"),
             ("kriiitaa", "Krita"),
             ("gimpp", "GNU Image Manipulation Program"), // not "gimp-plugin", which contains "gimpp" once squeezed
