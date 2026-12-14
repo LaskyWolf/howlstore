@@ -26,12 +26,88 @@ pub(crate) fn complete_base_name(path: &str) -> String {
 /// `None` when the entry is hidden, is not an application, is for another desktop, or only starts a Steam game.
 /// `language` is a locale name like "it_IT".
 pub fn parse_launcher(path: &str, text: &[u8], language: &str) -> Option<Launcher> {
-    let mut launcher = Launcher { path: path.into(), ..Default::default() };
-    let (mut name, mut comment, mut local_name, mut local_comment, mut kind, mut only_show_in) =
-        (String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
-    let (mut hidden, mut in_entry) = (false, false);
-    let short_language = language.split('_').next().unwrap_or("");
-    let (local_key, short_key) = (format!("[{language}]"), format!("[{short_language}]"));
+    let entry = DesktopEntry::read(text, language);
+    if !entry.startable() || !entry.for_kde() {
+        return None;
+    }
+    let DesktopEntry { name, comment, local_name, local_comment, icon, exec, .. } = entry;
+    let name = if local_name.is_empty() { name } else { local_name };
+    if name.is_empty() {
+        return None;
+    }
+    Some(Launcher {
+        id: complete_base_name(path),
+        name,
+        comment: if local_comment.is_empty() { comment } else { local_comment },
+        icon,
+        exec,
+        path: path.into(),
+        flatpak: path.contains("/flatpak/exports/"),
+    })
+}
+
+/// The keys of a [Desktop Entry] group that decide whether and how a launcher is shown.
+#[derive(Default)]
+struct DesktopEntry {
+    /// "[it_IT]" and "[it]": the tags of names in the user's language
+    local_key: String,
+    short_key: String,
+    name: String,
+    comment: String,
+    local_name: String,
+    local_comment: String,
+    icon: String,
+    exec: String,
+    kind: String,
+    only_show_in: String,
+    hidden: bool,
+}
+
+impl DesktopEntry {
+    fn read(text: &[u8], language: &str) -> Self {
+        let short_language = language.split('_').next().unwrap_or("");
+        let mut entry = DesktopEntry { local_key: format!("[{language}]"), short_key: format!("[{short_language}]"), ..Default::default() };
+        for (key, value) in entry_pairs(text) {
+            entry.set(&key, value);
+        }
+        entry
+    }
+
+    fn set(&mut self, key: &str, value: String) {
+        match key {
+            "Name" => self.name = value,
+            _ if self.localized(key, "Name", &self.local_name) => self.local_name = value,
+            "Comment" => self.comment = value,
+            _ if self.localized(key, "Comment", &self.local_comment) => self.local_comment = value,
+            "Icon" => self.icon = value,
+            "Exec" => self.exec = value,
+            "Type" => self.kind = value,
+            "OnlyShowIn" => self.only_show_in = value,
+            "NoDisplay" | "Hidden" => self.hidden |= value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    /// True when key is `field` in the user's language. "Name[it_IT]" always wins; "Name[it]" only fills an empty
+    /// `current`.
+    fn localized(&self, key: &str, field: &str, current: &str) -> bool {
+        key.strip_prefix(field).is_some_and(|tag| tag == self.local_key || (tag == self.short_key && current.is_empty()))
+    }
+
+    /// A visible application that starts something other than a Steam game; games are managed by Steam.
+    fn startable(&self) -> bool {
+        !self.hidden && self.kind == "Application" && !self.exec.is_empty() && !self.exec.contains("steam://rungameid")
+    }
+
+    fn for_kde(&self) -> bool {
+        self.only_show_in.is_empty() || self.only_show_in.split(';').any(|desktop| desktop == "KDE")
+    }
+}
+
+/// The trimmed `key=value` lines of the [Desktop Entry] group, in order. Comments and other groups are skipped.
+fn entry_pairs(text: &[u8]) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut in_entry = false;
     for raw in text.split(|&b| b == b'\n') {
         let line = String::from_utf8_lossy(raw);
         let line = line.trim();
@@ -42,39 +118,11 @@ pub fn parse_launcher(path: &str, text: &[u8], language: &str) -> Option<Launche
         if !in_entry || line.starts_with('#') {
             continue;
         }
-        let Some(equals) = line.find('=').filter(|&at| at >= 1) else { continue };
-        let (key, value) = (line[..equals].trim(), line[equals + 1..].trim().to_string());
-        let localized = |field: &str, current: &str| key.strip_prefix(field).is_some_and(|tag| tag == local_key || (tag == short_key && current.is_empty()));
-        match key {
-            "Name" => name = value,
-            _ if localized("Name", &local_name) => local_name = value,
-            "Comment" => comment = value,
-            _ if localized("Comment", &local_comment) => local_comment = value,
-            "Icon" => launcher.icon = value,
-            "Exec" => launcher.exec = value,
-            "Type" => kind = value,
-            "OnlyShowIn" => only_show_in = value,
-            "NoDisplay" | "Hidden" => hidden |= value.eq_ignore_ascii_case("true"),
-            _ => {}
+        if let Some((key, value)) = line.split_once('=').filter(|(key, _)| !key.is_empty()) {
+            pairs.push((key.trim().to_string(), value.trim().to_string()));
         }
     }
-    if hidden || kind != "Application" || launcher.exec.is_empty() {
-        return None;
-    }
-    if !only_show_in.is_empty() && !only_show_in.split(';').any(|desktop| desktop == "KDE") {
-        return None;
-    }
-    if launcher.exec.contains("steam://rungameid") {
-        return None; // Games are managed by Steam
-    }
-    launcher.name = if local_name.is_empty() { name } else { local_name };
-    launcher.comment = if local_comment.is_empty() { comment } else { local_comment };
-    if launcher.name.is_empty() {
-        return None;
-    }
-    launcher.id = complete_base_name(path);
-    launcher.flatpak = path.contains("/flatpak/exports/");
-    Some(launcher)
+    pairs
 }
 
 /// Every visible launcher in these folders and their subfolders. Like the menu, the first folder that has an ID wins,
@@ -192,6 +240,17 @@ mod tests {
         assert_eq!(parse_launcher("/x/g.desktop", b"[Desktop Entry]\nType=Application\nName=G\nOnlyShowIn=GNOME;", "en_US"), None); // no Exec, other desktop
         assert_eq!(parse_launcher("/x/s.desktop", b"[Desktop Entry]\nType=Application\nName=Game\nExec=steam steam://rungameid/1", "en_US"), None);
         // Steam game
+    }
+
+    #[test]
+    fn launcher_keys() {
+        let entry = |extra: &str| format!("[Desktop Entry]\nType=Application\nExec=x\nName=N\nComment=C\n{extra}");
+        let parse = |extra: &str| parse_launcher("/x/a.desktop", entry(extra).as_bytes(), "it_IT");
+        let names = parse("Name[it_IT]=Full\nName[it]=Short\nComment[it]=Uno\nComment[it]=Due\n# Name=Comment\n=x\n").unwrap();
+        assert_eq!((names.name.as_str(), names.comment.as_str()), ("Full", "Uno"));
+        assert_eq!(parse("OnlyShowIn=GNOME;KDE;\nIcon=i\n").unwrap().icon, "i");
+        assert_eq!(parse("Hidden=TRUE\n"), None);
+        assert_eq!(parse_launcher("/x/a.desktop", b"[Desktop Entry]\nType=Application\nExec=x\nName[it]=\n", "it_IT"), None);
     }
 
     #[test]
