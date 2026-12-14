@@ -245,11 +245,23 @@ impl Markup {
         if self.run.is_empty() {
             return;
         }
-        self.text.push_str(&self.run.split_whitespace().collect::<Vec<_>>().join(" "));
-        if self.run.ends_with(char::is_whitespace) && !self.run.trim().is_empty() {
-            self.text.push(' ');
+        let words = self.run.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !words.is_empty() {
+            // "<em>b</em> c": the space after a closed element separates words
+            if self.run.starts_with(char::is_whitespace) && self.after_closed_element() {
+                self.text.push(' ');
+            }
+            self.text.push_str(&words);
+            if self.run.ends_with(char::is_whitespace) {
+                self.text.push(' ');
+            }
         }
         self.run.clear();
+    }
+
+    /// The markup so far ends with an end tag or an empty element, not an opening tag.
+    fn after_closed_element(&self) -> bool {
+        self.text.rfind('<').is_some_and(|i| self.text[i..].starts_with("</") || self.text.ends_with("/>"))
     }
 
     fn open(&mut self, element: &BytesStart, language: &Language) {
@@ -675,7 +687,7 @@ mod tests {
         let mut buf = Vec::new();
         reader.read_event_into(&mut buf).unwrap(); // <description>
         let markup = inner_markup(&mut reader, &mut buf, &Language::new("it_IT")).unwrap();
-        assert_eq!(markup, "<p>One &amp; two </p><p>A <em>b</em>c&lt;d&gt;</p><br/>");
+        assert_eq!(markup, "<p>One &amp; two </p><p>A <em>b</em> c&lt;d&gt;</p><br/>");
     }
 
     #[test]
