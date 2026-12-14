@@ -92,55 +92,11 @@ fn checkupdates_db() -> String {
 
 /// `flatpak_versions`: installed Flatpak app id -> version, shown as "from". `current`: the running store's version.
 pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, String>, images: &[InstalledImage], current: &str, distro: &Distro) -> Found {
-    let pacman = distro.manager == Manager::Pacman;
     thread::scope(|scope| {
-        let store = scope.spawn(|| {
-            // The store updates itself with the package built for this system, which the system's package manager installs
-            if distro.manager == Manager::None || release_package(distro.family).is_none() {
-                return Vec::new();
-            }
-            // Offline or rate limited: no entry, nothing to report
-            let json = sources.get("https://api.github.com/repos/LaskyWolf/howlstore/releases/latest", 0).unwrap_or_default();
-            // Installed as the old woofstore package (the bridge old WoofStore updaters install): the latest release counts as
-            // newer, and its update swaps the package for howlstore
-            let bridge = pacman && sources.run("pacman", &["-Q", "woofstore"]).code == 0;
-            let entry = parse_self_update(&String::from_utf8_lossy(&json), if bridge { "0" } else { current });
-            entry.map(|e| if bridge { UpdateEntry { from: format!("{current} (WoofStore)"), ..e } } else { e }).into_iter().collect::<Vec<_>>()
-        });
-        // Exit codes: checkupdates 2 and paru 1 mean "nothing to update"; a missing tool (-1) is skipped.
-        let arch = scope.spawn(|| {
-            if distro.manager == Manager::PackageKit {
-                return packagekit_updates(sources, distro.family);
-            }
-            if !pacman {
-                return Ok(Vec::new());
-            }
-            let out = sources.run("checkupdates", &[]);
-            match out.code {
-                0 => Ok(parse_arch_updates(&out.stdout, "Arch")),
-                2 | -1 => Ok(Vec::new()),
-                _ => Err(format!("Arch packages: {}", out.stderr.trim())),
-            }
-        });
-        let aur = scope.spawn(|| {
-            if !pacman {
-                return Vec::new();
-            }
-            let out = sources.run("paru", &["-Qua"]);
-            if out.ok() {
-                parse_arch_updates(&out.stdout, "AUR")
-            } else {
-                Vec::new()
-            }
-        });
-        let flatpak = scope.spawn(|| {
-            let out = sources.run("flatpak", &["remote-ls", "--updates", "--columns=application,name,version,branch"]);
-            match out.code {
-                0 => Ok(parse_flatpak_updates(&out.stdout, flatpak_versions)),
-                -1 => Ok(Vec::new()),
-                _ => Err(format!("Flatpak: {}", out.stderr.trim())),
-            }
-        });
+        let store = scope.spawn(|| store_update(sources, current, distro));
+        let arch = scope.spawn(|| system_updates(sources, distro));
+        let aur = scope.spawn(|| aur_updates(sources, distro));
+        let flatpak = scope.spawn(|| flatpak_updates(sources, flatpak_versions));
         let images = scope.spawn(|| check_app_images(sources, images));
         let mut found = Found::default();
         found.entries.extend(store.join().unwrap_or_default());
@@ -156,6 +112,59 @@ pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, Strin
         found.problems.extend(images.problems);
         found
     })
+}
+
+/// A newer release of the store itself. The store updates itself with the package built for this system, which the
+/// system's package manager installs.
+fn store_update(sources: &dyn Sources, current: &str, distro: &Distro) -> Vec<UpdateEntry> {
+    if distro.manager == Manager::None || release_package(distro.family).is_none() {
+        return Vec::new();
+    }
+    // Offline or rate limited: no entry, nothing to report
+    let json = sources.get("https://api.github.com/repos/LaskyWolf/howlstore/releases/latest", 0).unwrap_or_default();
+    // Installed as the old woofstore package (the bridge old WoofStore updaters install): the latest release counts as
+    // newer, and its update swaps the package for howlstore
+    let bridge = distro.manager == Manager::Pacman && sources.run("pacman", &["-Q", "woofstore"]).code == 0;
+    let entry = parse_self_update(&String::from_utf8_lossy(&json), if bridge { "0" } else { current });
+    entry.map(|e| if bridge { UpdateEntry { from: format!("{current} (WoofStore)"), ..e } } else { e }).into_iter().collect()
+}
+
+/// The system's repository packages, from PackageKit or checkupdates. Exit codes: checkupdates 2 means "nothing to
+/// update"; a missing tool (-1) is skipped.
+fn system_updates(sources: &dyn Sources, distro: &Distro) -> Result<Vec<UpdateEntry>, String> {
+    match distro.manager {
+        Manager::PackageKit => return packagekit_updates(sources, distro.family),
+        Manager::Pacman => {}
+        Manager::None => return Ok(Vec::new()),
+    }
+    let out = sources.run("checkupdates", &[]);
+    match out.code {
+        0 => Ok(parse_arch_updates(&out.stdout, "Arch")),
+        2 | -1 => Ok(Vec::new()),
+        _ => Err(format!("Arch packages: {}", out.stderr.trim())),
+    }
+}
+
+/// AUR packages, on Arch only. paru exits with 1 when there is nothing to update, so a failure counts as nothing.
+fn aur_updates(sources: &dyn Sources, distro: &Distro) -> Vec<UpdateEntry> {
+    if distro.manager != Manager::Pacman {
+        return Vec::new();
+    }
+    let out = sources.run("paru", &["-Qua"]);
+    if !out.ok() {
+        return Vec::new();
+    }
+    parse_arch_updates(&out.stdout, "AUR")
+}
+
+/// Flatpak apps; Flatpak missing (-1) is skipped.
+fn flatpak_updates(sources: &dyn Sources, flatpak_versions: &HashMap<String, String>) -> Result<Vec<UpdateEntry>, String> {
+    let out = sources.run("flatpak", &["remote-ls", "--updates", "--columns=application,name,version,branch"]);
+    match out.code {
+        0 => Ok(parse_flatpak_updates(&out.stdout, flatpak_versions)),
+        -1 => Ok(Vec::new()),
+        _ => Err(format!("Flatpak: {}", out.stderr.trim())),
+    }
 }
 
 /// Where the tray keeps its last check, so the store can show it without checking again. AppImages are not in it.
@@ -271,42 +280,64 @@ fn check_one(sources: &dyn Sources, image: &InstalledImage) -> Found {
     let mut found = Found::default();
     // No update information: nothing to compare
     let Some(info) = appimage::update_info_text(&image.path).and_then(|text| appimage::parse_update_info(&text)) else { return found };
-    let (zsync_url, guessed_url, version, read_name_from_header) = match info {
-        // name.AppImage.zsync -> name.AppImage, unless the .zsync file names the real file (nightly builds change it)
-        UpdateInfo::Zsync { url } => (url.clone(), url.trim_end_matches(".zsync").to_string(), String::new(), true),
-        UpdateInfo::GitHub { owner, repo, tag, pattern } => {
-            let release = if tag == "latest" { "latest".to_string() } else { format!("tags/{tag}") };
-            let answer = sources.get(&format!("https://api.github.com/repos/{owner}/{repo}/releases/{release}"), 0);
-            let json = String::from_utf8_lossy(answer.as_deref().unwrap_or_default()).into_owned();
-            match appimage::pick_release_asset(&json, &pattern) {
-                // GitHub names the exact file
-                Some(asset) => (asset.zsync_url, asset.url, asset.version, false),
-                None => {
-                    found.problems.push(format!("{}: {}", image.name, answer.err().unwrap_or_else(|| "no matching release file".into())));
-                    return found;
-                }
-            }
-        }
-    };
-    let header = sources.get(&zsync_url, 4096);
-    let Some(newest) = header.as_deref().ok().and_then(appimage::zsync_sha1) else {
-        found.problems.push(format!("{}: {}", image.name, header.err().unwrap_or_else(|| "no checksum in the update file".into())));
-        return found;
-    };
-    let local = sha1_of(&image.path).unwrap_or_default();
-    if newest != local {
-        let target = if read_name_from_header { header.as_deref().ok().and_then(|h| appimage::zsync_download_url(h, &zsync_url)) } else { None };
-        found.entries.push(UpdateEntry {
-            id: image.id.clone(),
-            name: image.name.clone(),
-            from: String::new(),
-            to: if version.is_empty() { "newer".into() } else { version },
-            source: "AppImage".into(),
-            url: target.unwrap_or(guessed_url),
-            sha1: newest,
-        });
+    match newer_image(sources, image, info) {
+        Ok(entry) => found.entries.extend(entry),
+        Err(problem) => found.problems.push(format!("{}: {problem}", image.name)),
     }
     found
+}
+
+/// Where the publisher's newest file is described and downloaded.
+struct Newest {
+    zsync_url: String,
+    /// The download address unless the .zsync header names another file
+    guessed_url: String,
+    /// Empty when the publisher does not name one
+    version: String,
+    read_name_from_header: bool,
+}
+
+fn newest_of(sources: &dyn Sources, info: UpdateInfo) -> Result<Newest, String> {
+    match info {
+        // name.AppImage.zsync -> name.AppImage, unless the .zsync file names the real file (nightly builds change it)
+        UpdateInfo::Zsync { url } => {
+            Ok(Newest { guessed_url: url.trim_end_matches(".zsync").to_string(), zsync_url: url, version: String::new(), read_name_from_header: true })
+        }
+        UpdateInfo::GitHub { owner, repo, tag, pattern } => newest_on_github(sources, &owner, &repo, &tag, &pattern),
+    }
+}
+
+/// GitHub names the exact file.
+fn newest_on_github(sources: &dyn Sources, owner: &str, repo: &str, tag: &str, pattern: &str) -> Result<Newest, String> {
+    let release = if tag == "latest" { "latest".to_string() } else { format!("tags/{tag}") };
+    let answer = sources.get(&format!("https://api.github.com/repos/{owner}/{repo}/releases/{release}"), 0);
+    let json = String::from_utf8_lossy(answer.as_deref().unwrap_or_default()).into_owned();
+    let Some(asset) = appimage::pick_release_asset(&json, pattern) else {
+        return Err(answer.err().unwrap_or_else(|| "no matching release file".into()));
+    };
+    Ok(Newest { zsync_url: asset.zsync_url, guessed_url: asset.url, version: asset.version, read_name_from_header: false })
+}
+
+/// The update entry when the publisher's newest file has another checksum than the installed one.
+fn newer_image(sources: &dyn Sources, image: &InstalledImage, info: UpdateInfo) -> Result<Option<UpdateEntry>, String> {
+    let newest = newest_of(sources, info)?;
+    let header = sources.get(&newest.zsync_url, 4096);
+    let Some(sha1) = header.as_deref().ok().and_then(appimage::zsync_sha1) else {
+        return Err(header.err().unwrap_or_else(|| "no checksum in the update file".into()));
+    };
+    if sha1 == sha1_of(&image.path).unwrap_or_default() {
+        return Ok(None);
+    }
+    let named = header.as_deref().ok().filter(|_| newest.read_name_from_header).and_then(|h| appimage::zsync_download_url(h, &newest.zsync_url));
+    Ok(Some(UpdateEntry {
+        id: image.id.clone(),
+        name: image.name.clone(),
+        from: String::new(),
+        to: if newest.version.is_empty() { "newer".into() } else { newest.version },
+        source: "AppImage".into(),
+        url: named.unwrap_or(newest.guessed_url),
+        sha1,
+    }))
 }
 
 #[cfg(test)]
@@ -369,6 +400,15 @@ mod tests {
         fake.outputs.insert("pacman".into(), out(0, "woofstore 9.0.0-1\n", ""));
         let found = check_all(&fake, &HashMap::new(), &[], "9.0.0", &arch());
         assert_eq!((found.entries[0].from.as_str(), found.entries[0].to.as_str()), ("9.0.0 (WoofStore)", "9.0.0"));
+    }
+
+    #[test]
+    fn aur_updates_on_arch_only() {
+        let mut fake = Fake::default();
+        fake.outputs.insert("paru".into(), out(0, "yay 12-1 -> 13-1\n", ""));
+        let found = aur_updates(&fake, &arch());
+        assert_eq!((found[0].id.as_str(), found[0].source.as_str()), ("yay", "AUR"));
+        assert!(aur_updates(&fake, &howlstore_core::distro::detect("ID=fedora\n", true)).is_empty());
     }
 
     fn arch() -> Distro {
