@@ -10,57 +10,81 @@ use std::sync::LazyLock;
 /// its own). `read_file` returns the text of a file, or an empty string when it cannot be read. Repositories left without a server
 /// are dropped.
 pub fn chroot_pacman_conf(host_conf: &str, read_file: impl Fn(&str) -> String) -> String {
-    const KEPT_OPTIONS: [&str; 4] = ["Architecture", "SigLevel", "LocalFileSigLevel", "RemoteFileSigLevel"];
-    // A mirrorlist can hold hundreds of servers; pacman only ever tries the first few.
-    const MAX_SERVERS: usize = 10;
     let mut options = String::from("[options]\n");
-    let (mut repos, mut section, mut body) = (String::new(), String::new(), String::new());
-    let mut servers = 0;
-    let flush = |repos: &mut String, section: &str, body: &mut String, servers: &mut usize| {
-        if !section.is_empty() && *servers > 0 {
-            repos.push_str(&format!("\n[{section}]\n{body}"));
-        }
-        body.clear();
-        *servers = 0;
-    };
-    for line in host_conf.split('\n').map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            flush(&mut repos, &section, &mut body, &mut servers);
-            section = line[1..line.len() - 1].trim().to_string();
+    let mut repos = String::new();
+    let mut section = RepoSection::default();
+    for line in host_conf.split('\n').map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            repos += &section.text();
+            section = RepoSection { name: name.trim().to_string(), ..Default::default() };
             continue;
         }
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim());
-        if section == "options" {
-            if KEPT_OPTIONS.contains(&key) {
-                options += &format!("{key} = {value}\n");
-            }
-            continue;
-        }
-        if section.is_empty() {
-            continue;
-        }
-        if key == "SigLevel" || key == "Usage" {
-            body += &format!("{key} = {value}\n");
-        } else if key == "Server" && servers < MAX_SERVERS {
-            body += &format!("Server = {value}\n");
-            servers += 1;
-        } else if key == "Include" {
-            for item in read_file(value).split('\n').map(str::trim) {
-                let Some((name, server)) = item.split_once('=') else { continue };
-                if item.starts_with('#') || name.trim() != "Server" || servers >= MAX_SERVERS {
-                    continue;
-                }
-                body += &format!("Server = {}\n", server.trim());
-                servers += 1;
-            }
+        match section.name.as_str() {
+            "options" => options += &option_line(key, value),
+            "" => {}
+            _ => section.add(key, value, &read_file),
         }
     }
-    flush(&mut repos, &section, &mut body, &mut servers);
-    options + &repos
+    options + &repos + &section.text()
+}
+
+/// The `[options]` line kept for the chroot, or nothing for options that only make sense on the host.
+fn option_line(key: &str, value: &str) -> String {
+    const KEPT_OPTIONS: [&str; 4] = ["Architecture", "SigLevel", "LocalFileSigLevel", "RemoteFileSigLevel"];
+    if KEPT_OPTIONS.contains(&key) {
+        format!("{key} = {value}\n")
+    } else {
+        String::new()
+    }
+}
+
+/// One repository of the chroot's pacman.conf while it is read.
+#[derive(Default)]
+struct RepoSection {
+    name: String,
+    body: String,
+    servers: usize,
+}
+
+impl RepoSection {
+    fn add(&mut self, key: &str, value: &str, read_file: &impl Fn(&str) -> String) {
+        match key {
+            "SigLevel" | "Usage" => self.body += &format!("{key} = {value}\n"),
+            "Server" => self.add_server(value),
+            "Include" => mirrorlist_servers(&read_file(value)).for_each(|server| self.add_server(server)),
+            _ => {}
+        }
+    }
+
+    fn add_server(&mut self, server: &str) {
+        // A mirrorlist can hold hundreds of servers; pacman only ever tries the first few.
+        const MAX_SERVERS: usize = 10;
+        if self.servers < MAX_SERVERS {
+            self.body += &format!("Server = {server}\n");
+            self.servers += 1;
+        }
+    }
+
+    /// The repository as pacman.conf text; empty when it has no server.
+    fn text(&self) -> String {
+        if self.name.is_empty() || self.servers == 0 {
+            return String::new();
+        }
+        format!("\n[{}]\n{}", self.name, self.body)
+    }
+}
+
+/// The addresses of the uncommented Server lines in a mirrorlist.
+fn mirrorlist_servers(mirrorlist: &str) -> impl Iterator<Item = &str> {
+    mirrorlist
+        .split('\n')
+        .map(str::trim)
+        .filter(|item| !item.starts_with('#'))
+        .filter_map(|item| item.split_once('='))
+        .filter(|(name, _)| name.trim() == "Server")
+        .map(|(_, server)| server.trim())
 }
 
 /// The bash script of an AUR build: $1 package name, $2 "--needed" or "", $3 chroot directory holding pacman.conf (see
@@ -179,6 +203,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chroot_conf_exact_text() {
+        let a = "Server = https://a.example/$repo/os/$arch\n";
+        let b = "Server = https://b.example/$repo/os/$arch\n";
+        let expected = format!(
+            "[options]\nArchitecture = auto\nSigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n\n[core]\n{a}{b}\n[multilib]\n{a}{b}\n[own]\nServer = https://own.example/$repo\n"
+        );
+        assert_eq!(conf(), expected);
+        // At most ten servers per repository, counting Server and Include lines together
+        let many = (0..8).map(|i| format!("Server = https://{i}.example\n")).collect::<String>();
+        let capped = chroot_pacman_conf(&format!("[big]\nUsage = Sync\n{many}Include = list\nServer = https://late.example\n"), |_| {
+            "#Server = https://off.example\nServer=https://x.example\nServer = https://y.example\nServer = https://z.example\n".into()
+        });
+        assert_eq!(capped, format!("[options]\n\n[big]\nUsage = Sync\n{many}Server = https://x.example\nServer = https://y.example\n"));
+    }
+
     struct Stubs {
         bin: tempfile::TempDir,
         work: tempfile::TempDir,
@@ -270,9 +310,8 @@ mod tests {
         // Updates: every package asked for is installed as itself, and one that needs another sees it in its build
         let (code, log) = s.build_targets("foo dep", "--needed", &[dep.clone(), foo.clone()], false);
         assert!(code == 0 && log.contains(&format!("makechrootpkg foo -r {chroot} -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
-        assert!(log.contains(&format!(
-            "pkexec howlstore-root install-files --needed {work}/dep/dep-1-1-x86_64.pkg.tar.zst {work}/foo/foo-1-1-x86_64.pkg.tar.zst\n"
-        )));
+        assert!(log
+            .contains(&format!("pkexec howlstore-root install-files --needed {work}/dep/dep-1-1-x86_64.pkg.tar.zst {work}/foo/foo-1-1-x86_64.pkg.tar.zst\n")));
 
         // A failed build installs nothing and stops the rest
         let (code, log) = s.build("--needed", &[dep, foo], true);

@@ -48,6 +48,8 @@ public Q_SLOTS:
 
 private:
     void startSession();
+    void watchSession(PolkitQt1::Agent::Session *session);
+    void sessionCompleted(bool gained);
     void finish();
 
     QPointer<PolkitQt1::Agent::Session> m_session;

@@ -19,6 +19,13 @@ pub enum Status {
     Cancelled,
 }
 
+impl Status {
+    /// Waiting, waiting for the password, or running: not ended yet.
+    fn is_active(self) -> bool {
+        matches!(self, Status::Waiting | Status::Password | Status::Running)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Record {
     pub id: u64,
@@ -154,36 +161,37 @@ impl Activity {
     /// Queues the job and starts it at once when its lane is free. Refused when the program is missing or an operation with
     /// the same title is already waiting or running.
     pub fn push(&mut self, lane: Lane, mut spec: JobSpec) -> Result<u64, String> {
-        let program = spec.program.to_string_lossy().into_owned();
-        let found = if program.contains('/') { spec.program.is_file() } else { find_executable(&program).is_some() };
-        if !found {
-            return Err(format!("Install {program} and try again."));
+        if !program_exists(&spec.program) {
+            return Err(format!("Install {} and try again.", spec.program.to_string_lossy()));
         }
-        if self.records.iter().any(|r| r.title == spec.title && matches!(r.status, Status::Waiting | Status::Password | Status::Running)) {
+        if self.records.iter().any(|r| r.title == spec.title && r.status.is_active()) {
             return Err(format!("{} is already running or waiting", spec.title));
         }
         if spec.steps.is_empty() {
-            spec.steps = if spec.title.starts_with("Remove") {
-                vec!["Prepare".into(), "Remove".into()]
-            } else {
-                vec!["Prepare".into(), "Download".into(), "Install".into()]
-            };
+            spec.steps = default_steps(&spec.title);
         }
-        // sudo has no terminal here, so it asks for the password through this helper
-        let askpass = self.data.join("askpass.sh");
-        if write_askpass(&askpass).is_ok() {
-            spec.env.push(("SUDO_ASKPASS".into(), askpass.to_string_lossy().into_owned()));
-        }
-        spec.env.push(("LC_ALL".into(), "C.UTF-8".into()));
-        if let Some(path) = &self.job_path {
-            spec.env.push(("PATH".into(), path.clone()));
-        }
+        spec.env.extend(self.job_env());
         let record =
             Record { id: 0, title: spec.title.clone(), lane, steps: spec.steps.clone(), status: Status::Waiting, log: String::new(), markers: Vec::new() };
         let id = self.queue.push(lane, spec);
         self.records.push(Record { id, ..record });
         self.pump();
         Ok(id)
+    }
+
+    /// The environment every job gets on top of its own.
+    fn job_env(&self) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        // sudo has no terminal here, so it asks for the password through this helper
+        let askpass = self.data.join("askpass.sh");
+        if write_askpass(&askpass).is_ok() {
+            env.push(("SUDO_ASKPASS".into(), askpass.to_string_lossy().into_owned()));
+        }
+        env.push(("LC_ALL".into(), "C.UTF-8".into()));
+        if let Some(path) = &self.job_path {
+            env.push(("PATH".into(), path.clone()));
+        }
+        env
     }
 
     /// Sets the step markers of an operation (see [`Record::markers`]).
@@ -212,7 +220,7 @@ impl Activity {
 
     /// Forgets ended and cancelled jobs.
     pub fn clear_ended(&mut self) {
-        self.records.retain(|r| matches!(r.status, Status::Waiting | Status::Password | Status::Running));
+        self.records.retain(|r| r.status.is_active());
     }
 
     /// Reads new output and notices ended jobs. Returns the ids of jobs that ended in this tick.
@@ -315,6 +323,22 @@ fn write_askpass(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+/// A path names the file itself; a bare name is looked up in PATH.
+fn program_exists(program: &std::path::Path) -> bool {
+    let name = program.to_string_lossy();
+    if name.contains('/') {
+        program.is_file()
+    } else {
+        find_executable(&name).is_some()
+    }
+}
+
+/// The steps a job shows when it names none: removing, or downloading and installing.
+fn default_steps(title: &str) -> Vec<String> {
+    let steps: &[&str] = if title.starts_with("Remove") { &["Prepare", "Remove"] } else { &["Prepare", "Download", "Install"] };
+    steps.iter().map(|s| s.to_string()).collect()
+}
+
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(name)).find(|path| path.is_file())
 }
@@ -381,6 +405,17 @@ mod tests {
         assert_eq!(record.step(), 0);
         activity.clear_ended();
         assert!(activity.records().is_empty());
+    }
+
+    #[test]
+    fn jobs_without_steps_get_the_usual_ones() {
+        let data = tempfile::tempdir().unwrap();
+        let mut activity = Activity::new(data.path());
+        let remove = activity.push(Lane::Pacman, JobSpec { steps: Vec::new(), ..sh("Remove a", "true") }).unwrap();
+        let install = activity.push(Lane::Flatpak, JobSpec { steps: Vec::new(), ..sh("Install b", "true") }).unwrap();
+        assert_eq!(activity.record(remove).unwrap().steps, ["Prepare", "Remove"]);
+        assert_eq!(activity.record(install).unwrap().steps, ["Prepare", "Download", "Install"]);
+        run_until_idle(&mut activity);
     }
 
     #[test]

@@ -8,37 +8,52 @@ use std::io::BufRead;
 use yaml_rust2::{Yaml, YamlLoader};
 
 pub fn parse_dep11(input: impl BufRead, language: &Language) -> Result<Vec<Component>, String> {
-    let (mut origin, mut media) = (String::new(), String::new());
-    let mut components = Vec::new();
+    let mut catalogue = Catalogue::default();
     let mut document = String::new();
-    let mut header = true;
-    let mut lines = input.lines();
-    loop {
-        let line = lines.next().transpose().map_err(|e| e.to_string())?;
-        if let Some(line) = line.as_deref().filter(|l| *l != "---") {
-            document.push_str(line);
-            document.push('\n');
-            continue;
-        }
-        if !document.trim().is_empty() {
-            // Only apps are parsed: most documents are fonts, codecs and drivers
-            let app = document.lines().any(|l| l == "Type: desktop-application" || l == "Type: desktop");
-            if header || app {
-                let docs = YamlLoader::load_from_str(&document).map_err(|e| e.to_string())?;
-                let doc = docs.first().unwrap_or(&Yaml::Null);
-                if header {
-                    origin = text(&doc["Origin"]);
-                    media = text(&doc["MediaBaseUrl"]);
-                    header = false;
-                } else {
-                    components.push(component(doc, &origin, &media, language));
-                }
-            }
+    for line in input.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line == "---" {
+            catalogue.add(&document, language)?;
             document.clear();
+        } else {
+            document.push_str(&line);
+            document.push('\n');
         }
-        if line.is_none() {
-            return Ok(components);
+    }
+    catalogue.add(&document, language)?;
+    Ok(catalogue.components)
+}
+
+/// What the documents read so far gave.
+#[derive(Default)]
+struct Catalogue {
+    /// The first document, which names the origin and the media address, was read
+    header_read: bool,
+    origin: String,
+    media: String,
+    components: Vec<Component>,
+}
+
+impl Catalogue {
+    /// Reads one document. Only apps are parsed: most documents are fonts, codecs and drivers.
+    fn add(&mut self, document: &str, language: &Language) -> Result<(), String> {
+        if document.trim().is_empty() {
+            return Ok(());
         }
+        let app = document.lines().any(|l| l == "Type: desktop-application" || l == "Type: desktop");
+        if self.header_read && !app {
+            return Ok(());
+        }
+        let docs = YamlLoader::load_from_str(document).map_err(|e| e.to_string())?;
+        let doc = docs.first().unwrap_or(&Yaml::Null);
+        if self.header_read {
+            self.components.push(component(doc, &self.origin, &self.media, language));
+        } else {
+            self.origin = text(&doc["Origin"]);
+            self.media = text(&doc["MediaBaseUrl"]);
+            self.header_read = true;
+        }
+        Ok(())
     }
 }
 
@@ -103,6 +118,9 @@ fn component(doc: &Yaml, origin: &str, media: &str, language: &Language) -> Comp
         categories: texts(&doc["Categories"]),
         keywords: localised(&doc["Keywords"], language).map(texts).unwrap_or_default(),
         desktop_id: texts(&doc["Launchable"]["desktop-id"]).into_iter().next(),
+        releases: releases(&doc["Releases"], language),
+        icons: icons(&doc["Icon"], media),
+        screenshots: screenshots(&doc["Screenshots"], media),
         ..Component::default()
     };
     if let Some(bundles) = doc["Bundles"].as_vec() {
@@ -111,32 +129,49 @@ fn component(doc: &Yaml, origin: &str, media: &str, language: &Language) -> Comp
     if let Some(urls) = doc["Url"].as_hash() {
         c.urls = urls.iter().map(|(kind, url)| (text(kind), text(url))).collect();
     }
-    for release in doc["Releases"].as_vec().into_iter().flatten() {
-        let timestamp = release["unix-timestamp"].as_i64().or_else(|| date_seconds(&text(&release["date"]))).unwrap_or(0);
-        c.releases.push(Release { version: text(&release["version"]), timestamp, description: localised_text(&release["description"], language) });
-    }
-    c.releases.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
-    let icon = &doc["Icon"];
-    for cached in icon["cached"].as_vec().into_iter().flatten() {
-        c.icons.push(Icon { kind: "cached".into(), width: image(cached, "", "").width, value: text(&cached["name"]) });
-    }
-    for remote in icon["remote"].as_vec().into_iter().flatten() {
-        c.icons.push(Icon { kind: "remote".into(), width: image(remote, "", "").width, value: address(media, &text(&remote["url"])) });
-    }
-    if !text(&icon["stock"]).is_empty() {
-        c.icons.push(Icon { kind: "stock".into(), width: 0, value: text(&icon["stock"]) });
-    }
-    let mut shots: Vec<(bool, Vec<Image>)> = Vec::new();
-    for shot in doc["Screenshots"].as_vec().into_iter().flatten() {
-        let mut images: Vec<Image> = shot["thumbnails"].as_vec().into_iter().flatten().map(|t| image(t, "thumbnail", media)).collect();
-        if !shot["source-image"].is_badvalue() {
-            images.push(image(&shot["source-image"], "source", media));
-        }
-        shots.push((shot["default"].as_bool() == Some(true), images));
-    }
-    shots.sort_by_key(|(default, _)| !default); // Stable: the default first, the rest in their order
-    c.screenshots = shots.into_iter().map(|(_, images)| images).collect();
     c
+}
+
+/// Newest first.
+fn releases(list: &Yaml, language: &Language) -> Vec<Release> {
+    let mut releases: Vec<Release> = list
+        .as_vec()
+        .into_iter()
+        .flatten()
+        .map(|release| Release {
+            version: text(&release["version"]),
+            timestamp: release["unix-timestamp"].as_i64().or_else(|| date_seconds(&text(&release["date"]))).unwrap_or(0),
+            description: localised_text(&release["description"], language),
+        })
+        .collect();
+    releases.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
+    releases
+}
+
+/// The cached icon files, the remote icons and the theme icon, in that order.
+fn icons(icon: &Yaml, media: &str) -> Vec<Icon> {
+    let listed = |kind: &str| icon[kind].as_vec().into_iter().flatten();
+    let width = |item: &Yaml| image(item, "", "").width;
+    let cached = listed("cached").map(|item| Icon { kind: "cached".into(), width: width(item), value: text(&item["name"]) });
+    let remote = listed("remote").map(|item| Icon { kind: "remote".into(), width: width(item), value: address(media, &text(&item["url"])) });
+    let stock = Some(text(&icon["stock"])).filter(|name| !name.is_empty()).map(|value| Icon { kind: "stock".into(), width: 0, value });
+    cached.chain(remote).chain(stock).collect()
+}
+
+/// One list of images per screenshot, the default screenshot first.
+fn screenshots(list: &Yaml, media: &str) -> Vec<Vec<Image>> {
+    let mut shots: Vec<(bool, Vec<Image>)> = list.as_vec().into_iter().flatten().map(|shot| (shot["default"].as_bool() == Some(true), shot_images(shot, media))).collect();
+    shots.sort_by_key(|(default, _)| !default); // Stable: the default first, the rest in their order
+    shots.into_iter().map(|(_, images)| images).collect()
+}
+
+/// The thumbnails of a screenshot, then its source image.
+fn shot_images(shot: &Yaml, media: &str) -> Vec<Image> {
+    let mut images: Vec<Image> = shot["thumbnails"].as_vec().into_iter().flatten().map(|t| image(t, "thumbnail", media)).collect();
+    if !shot["source-image"].is_badvalue() {
+        images.push(image(&shot["source-image"], "source", media));
+    }
+    images
 }
 
 #[cfg(test)]
@@ -222,7 +257,10 @@ Screenshots:
         assert_eq!(krita.urls, [("homepage".to_string(), "https://krita.org/".to_string())]);
         let versions: Vec<_> = krita.releases.iter().map(|r| (r.version.as_str(), r.description.as_str())).collect();
         assert_eq!(versions, [("5.3.0", "<p>Faster brushes</p>"), ("5.2", "")], "newest first; 5.2 is a number in YAML");
-        assert_eq!(krita.fallback_icon(), Some("https://appstream.debian.org/media/trixie/org/kde/krita/icons/128x128/krita_krita.png"));
+        let icons: Vec<_> = krita.icons.iter().map(|i| (i.kind.as_str(), i.width, i.value.as_str())).collect();
+        assert_eq!(icons[0], ("cached", 64, "krita_krita.png"));
+        assert_eq!((icons[1].0, icons[1].1, icons[2]), ("remote", 128, ("stock", 0, "krita")));
+        assert_eq!(krita.fallback_icon(),Some("https://appstream.debian.org/media/trixie/org/kde/krita/icons/128x128/krita_krita.png"));
         assert_eq!(
             krita.screenshot_urls(2),
             ["https://appstream.debian.org/media/trixie/org/kde/krita/first_624x338.png", "https://appstream.debian.org/media/trixie/org/kde/krita/second_624x338.png"],

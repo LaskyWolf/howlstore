@@ -52,6 +52,17 @@ pub fn prepare_aur(sources: &dyn Sources, cache_dir: &Path, base: &str) -> Resul
         .map_err(|_| "Cannot create a review folder.".to_string())?;
     let snapshot = ReviewSnapshot { dir: Some(Arc::new(dir)), hashes: BTreeMap::new() };
     let checkout = snapshot.path().expect("the snapshot has a folder");
+    let (commit, listed) = clone_build_files(sources, &checkout, base)?;
+    let (recipe, hashes) = read_recipe(&checkout, &listed)?;
+    if !hashes.contains_key("PKGBUILD") {
+        return Err("No PKGBUILD was found.".into());
+    }
+    Ok(PreparedReview { recipe, commit: commit.trim().to_string(), snapshot: ReviewSnapshot { hashes, ..snapshot } })
+}
+
+/// Clones the package base into `checkout` with git hooks off and local-file clones refused. Returns the commit and
+/// the files git tracks, separated by NUL.
+fn clone_build_files(sources: &dyn Sources, checkout: &Path, base: &str) -> Result<(String, String), String> {
     let checkout_arg = checkout.to_string_lossy();
     let url = format!("https://aur.archlinux.org/{base}.git");
     let git = |args: &[&str]| {
@@ -66,30 +77,39 @@ pub fn prepare_aur(sources: &dyn Sources, cache_dir: &Path, base: &str) -> Resul
         .map_err(|e| format!("Cannot download AUR build files: {e}"))?;
     let commit = git(&["-C", &checkout_arg, "rev-parse", "HEAD"])?;
     let listed = git(&["-C", &checkout_arg, "ls-files", "-z"])?;
+    Ok((commit, listed))
+}
 
+/// The review text of every listed file and each file's hash. Refuses as soon as one file cannot be reviewed in full
+/// or the text grows over [`MAX_RECIPE`].
+fn read_recipe(checkout: &Path, listed: &str) -> Result<(String, BTreeMap<String, [u8; 32]>), String> {
     let mut recipe = String::new();
     let mut hashes = BTreeMap::new();
     for name in listed.split('\0').filter(|n| !n.is_empty()) {
-        let path = checkout.join(name);
-        let meta = fs::symlink_metadata(&path);
-        let reviewable = meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_FILE) && !name.chars().any(|c| c < '\x20');
-        if !reviewable {
-            return Err("This recipe contains a symlink, oversized file, or unsupported filename. Review it manually before installing.".into());
-        }
-        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-        if bytes.contains(&0) {
-            return Err("This recipe includes a binary file. The store cannot provide a complete text review.".into());
-        }
+        let bytes = read_reviewable(checkout, name)?;
         if recipe.len() + bytes.len() > MAX_RECIPE {
             return Err("The review exceeds 1 MiB. Review this package manually.".into());
         }
         hashes.insert(name.to_string(), sha256(&bytes));
         recipe += &format!("\n──── {name} ────\n{}\n", String::from_utf8_lossy(&bytes));
     }
-    if !hashes.contains_key("PKGBUILD") {
-        return Err("No PKGBUILD was found.".into());
+    Ok((recipe, hashes))
+}
+
+/// The bytes of one build file, if a user can review it as text: a regular file (not a symlink) up to [`MAX_FILE`],
+/// no control characters in its name, no NUL bytes in it.
+fn read_reviewable(checkout: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let path = checkout.join(name);
+    let meta = fs::symlink_metadata(&path);
+    let reviewable = meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_FILE) && !name.chars().any(|c| c < '\x20');
+    if !reviewable {
+        return Err("This recipe contains a symlink, oversized file, or unsupported filename. Review it manually before installing.".into());
     }
-    Ok(PreparedReview { recipe, commit: commit.trim().to_string(), snapshot: ReviewSnapshot { hashes, ..snapshot } })
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if bytes.contains(&0) {
+        return Err("This recipe includes a binary file. The store cannot provide a complete text review.".into());
+    }
+    Ok(bytes)
 }
 
 /// The dependencies no repository provides, by name, provided name or version: those must come from the AUR.
@@ -171,14 +191,7 @@ pub(crate) mod tests {
             if args.contains(&"clone") {
                 assert_eq!(&args[..4], ["-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never"]);
                 let checkout = Path::new(args.last().unwrap());
-                for (name, content) in &files {
-                    let path = checkout.join(name);
-                    fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    match content.strip_prefix("->") {
-                        Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
-                        None => fs::write(path, content).unwrap(),
-                    }
-                }
+                files.iter().for_each(|(name, content)| write_file(&checkout.join(name), content));
                 ok("")
             } else if args.contains(&"rev-parse") {
                 ok("0123456789abcdef0123456789abcdef01234567\n")
@@ -187,6 +200,15 @@ pub(crate) mod tests {
             }
         });
         Fake { runner: Some(runner), ..Default::default() }
+    }
+
+    /// Writes `content`, or a symlink for content "->target".
+    fn write_file(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match content.strip_prefix("->") {
+            Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+            None => fs::write(path, content).unwrap(),
+        }
     }
 
     #[test]

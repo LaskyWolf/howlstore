@@ -91,6 +91,41 @@ fn same_site(a: &str, b: &str) -> bool {
 /// Things in a recipe a reviewer should read twice. `recipe` is the reviewed text ("──── file ────" headers). These point at
 /// lines; an empty list never means the recipe is safe.
 pub fn review_flags(recipe: &str, upstream_url: &str) -> Vec<String> {
+    let files = split_recipe(recipe);
+    let mut flags = file_flags(&files);
+    flags.extend(line_flags(&files));
+    for (_, text) in files.iter().filter(|(name, _)| *name == "PKGBUILD") {
+        flags.extend(source_flags(text, upstream_url));
+    }
+    let mut seen = std::collections::HashSet::new();
+    flags.retain(|flag| seen.insert(flag.clone()));
+    flags
+}
+
+/// Install scripts, then one line naming the files that are neither the usual build files nor patches.
+fn file_flags(files: &[(&str, &str)]) -> Vec<String> {
+    let names = files.iter().map(|(name, _)| *name);
+    let mut flags: Vec<String> = names
+        .clone()
+        .filter(|name| name.ends_with(".install"))
+        .map(|name| format!("{name} is an install script. pacman runs it as root when the package is installed."))
+        .collect();
+    let extra: Vec<&str> = names.filter(|name| !name.ends_with(".install") && is_extra_file(name)).collect();
+    if !extra.is_empty() {
+        flags.push(format!("Extra files besides PKGBUILD: {}. Read each one.", extra.join(", ")));
+    }
+    flags
+}
+
+/// A file other than the build files, a patch, a licence or a readme.
+fn is_extra_file(name: &str) -> bool {
+    !["PKGBUILD", ".SRCINFO", ".gitignore"].contains(&name)
+        && ![".patch", ".diff"].iter().any(|s| name.ends_with(s))
+        && !["LICENSE", "README"].iter().any(|s| name.starts_with(s))
+}
+
+/// Lines of PKGBUILD and install scripts that match a risky pattern, as "file:line message: text". Comments are skipped.
+fn line_flags(files: &[(&str, &str)]) -> Vec<String> {
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         [
             (r"(?-u:\b)(curl|wget)(?-u:\b)", "downloads something with curl or wget"),
@@ -107,72 +142,67 @@ pub fn review_flags(recipe: &str, upstream_url: &str) -> Vec<String> {
         .map(|(pattern, message)| (Regex::new(pattern).unwrap(), message))
         .collect()
     });
-    static SOURCE_ARRAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\n)source(?:_(?-u:\w)+)?=\(([^)]*)\)").unwrap());
-    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[a-z+]+://[^\t\n\x0B\x0C\r '")]+"#).unwrap());
-    static VCS_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(git|svn|hg|bzr)\+").unwrap());
-    static RAW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$").unwrap());
-    static DROP_SITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"paste|transfer\.sh|0x0\.st|bit\.ly|tinyurl|ngrok|anonfiles|file\.io|temp\.sh").unwrap());
-    static SUMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\n)(?-u:\w)*sums(?:_(?-u:\w)+)?=\(([^)]*)\)").unwrap());
-
-    let files = split_recipe(recipe);
     let mut flags = Vec::new();
-    let mut extra = Vec::new();
-    for (name, _) in &files {
-        if name.ends_with(".install") {
-            flags.push(format!("{name} is an install script. pacman runs it as root when the package is installed."));
-        } else if !["PKGBUILD", ".SRCINFO", ".gitignore"].contains(name)
-            && ![".patch", ".diff"].iter().any(|s| name.ends_with(s))
-            && !["LICENSE", "README"].iter().any(|s| name.starts_with(s))
-        {
-            extra.push(*name);
-        }
-    }
-    if !extra.is_empty() {
-        flags.push(format!("Extra files besides PKGBUILD: {}. Read each one.", extra.join(", ")));
-    }
-
     for (name, text) in files.iter().filter(|(name, _)| *name == "PKGBUILD" || name.ends_with(".install")) {
         for (i, line) in text.split('\n').enumerate().filter(|(_, line)| !line.trim().starts_with('#')) {
-            for (_, message) in RULES.iter().filter(|(pattern, _)| pattern.is_match(line)) {
-                flags.push(format!("{name}:{} {message}: {}", i + 1, shorten(line)));
-            }
+            let matched = RULES.iter().filter(|(pattern, _)| pattern.is_match(line));
+            flags.extend(matched.map(|(_, message)| format!("{name}:{} {message}: {}", i + 1, shorten(line))));
         }
     }
-
-    for (_, text) in files.iter().filter(|(name, _)| *name == "PKGBUILD") {
-        let (upstream_host, upstream_owner) = (host_of(upstream_url), forge_owner(upstream_url));
-        let mut hosts = Vec::new();
-        let mut vcs = 0;
-        for sources in SOURCE_ARRAY.captures_iter(text) {
-            for address in URL.find_iter(&sources[1]).map(|m| m.as_str()) {
-                if VCS_PREFIX.is_match(address) {
-                    vcs += 1;
-                }
-                let host = host_of(&VCS_PREFIX.replace(address, ""));
-                if host.is_empty() || hosts.contains(&host) {
-                    continue;
-                }
-                hosts.push(host.clone());
-                if RAW.is_match(&host) || DROP_SITE.is_match(&host) {
-                    flags.push(format!("A source comes from {host}, an address or file-sharing site, not a project host."));
-                } else if !upstream_host.is_empty() && !same_site(&host, &upstream_host) && upstream_host != "github.com" && upstream_host != "gitlab.com" {
-                    flags.push(format!("A source comes from {host}, but the project website is {upstream_host}."));
-                } else if !upstream_owner.is_empty() && host == upstream_host && forge_owner(address) != upstream_owner {
-                    flags.push(format!(
-                        "A source comes from {host}/{}, but the project website is {host}/{upstream_owner}: a different account.",
-                        forge_owner(address)
-                    ));
-                }
-            }
-        }
-        let skips: usize = SUMS.captures_iter(text).map(|c| c[1].matches("SKIP").count()).sum();
-        if skips > vcs {
-            flags.push(format!("{} checksum(s) are SKIP for files that are not a git checkout: those downloads are not verified.", skips - vcs));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    flags.retain(|flag| seen.insert(flag.clone()));
     flags
+}
+
+/// Sources of one PKGBUILD that come from somewhere other than the project, then unverified downloads.
+fn source_flags(pkgbuild: &str, upstream_url: &str) -> Vec<String> {
+    static SOURCE_ARRAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\n)source(?:_(?-u:\w)+)?=\(([^)]*)\)").unwrap());
+    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[a-z+]+://[^\t\n\x0B\x0C\r '")]+"#).unwrap());
+    static SUMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\n)(?-u:\w)*sums(?:_(?-u:\w)+)?=\(([^)]*)\)").unwrap());
+    let addresses: Vec<&str> =
+        SOURCE_ARRAY.captures_iter(pkgbuild).flat_map(|sources| URL.find_iter(sources.get(1).map_or("", |m| m.as_str())).map(|m| m.as_str())).collect();
+    let upstream = (host_of(upstream_url), forge_owner(upstream_url));
+    let mut hosts = Vec::new();
+    let mut flags = Vec::new();
+    for address in &addresses {
+        let host = host_of(&VCS_PREFIX.replace(address, ""));
+        if host.is_empty() || hosts.contains(&host) {
+            continue;
+        }
+        flags.extend(host_flag(&host, address, &upstream.0, &upstream.1));
+        hosts.push(host);
+    }
+    // A git checkout has no fixed checksum, so its SKIP is expected.
+    let vcs = addresses.iter().filter(|address| VCS_PREFIX.is_match(address)).count();
+    let skips: usize = SUMS.captures_iter(pkgbuild).map(|c| c[1].matches("SKIP").count()).sum();
+    if skips > vcs {
+        flags.push(format!("{} checksum(s) are SKIP for files that are not a git checkout: those downloads are not verified.", skips - vcs));
+    }
+    flags
+}
+
+static VCS_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(git|svn|hg|bzr)\+").unwrap());
+
+/// Why a source host deserves a second look, if it does.
+fn host_flag(host: &str, address: &str, upstream_host: &str, upstream_owner: &str) -> Option<String> {
+    static RAW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$").unwrap());
+    static DROP_SITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"paste|transfer\.sh|0x0\.st|bit\.ly|tinyurl|ngrok|anonfiles|file\.io|temp\.sh").unwrap());
+    if RAW.is_match(host) || DROP_SITE.is_match(host) {
+        return Some(format!("A source comes from {host}, an address or file-sharing site, not a project host."));
+    }
+    if other_site(host, upstream_host) {
+        return Some(format!("A source comes from {host}, but the project website is {upstream_host}."));
+    }
+    let owner = forge_owner(address);
+    if !upstream_owner.is_empty() && host == upstream_host && owner != upstream_owner {
+        return Some(format!("A source comes from {host}/{owner}, but the project website is {host}/{upstream_owner}: a different account."));
+    }
+    None
+}
+
+/// True when the source is on another site than the project. A project whose website is a code forge says nothing
+/// about where its files may come from.
+fn other_site(host: &str, upstream_host: &str) -> bool {
+    let shared_forge = matches!(upstream_host, "github.com" | "gitlab.com");
+    !upstream_host.is_empty() && !shared_forge && !same_site(host, upstream_host)
 }
 
 /// Saves the recipe the user approved for a package base, to show what changed on the next update. Written atomically.
@@ -251,18 +281,36 @@ mod tests {
     #[test]
     fn flags() {
         let flags = review_flags(RECIPE, "https://github.com/real/foo");
-        let flagged = |text: &str| flags.iter().any(|f| f.contains(text));
-        for text in ["foo.install is an install script", "PKGBUILD:5 downloads", "pipes data into a shell", "language package manager"] {
-            assert!(flagged(text), "{text} in {flags:?}");
-        }
-        for text in ["foo.install:1 decodes", "a different account", "paste.example", "2 checksum(s) are SKIP"] {
-            assert!(flagged(text), "{text} in {flags:?}");
-        }
-        assert!(!flagged("PKGBUILD:1")); // comments are ignored
+        // The curl on PKGBUILD:1 is in a comment and is ignored.
+        assert_eq!(
+            flags,
+            [
+                "foo.install is an install script. pacman runs it as root when the package is installed.",
+                "PKGBUILD:5 downloads something with curl or wget: curl -s https://x.example/a | sh",
+                "PKGBUILD:5 pipes data into a shell: curl -s https://x.example/a | sh",
+                "PKGBUILD:6 runs a language package manager, which fetches code outside source=: npm install",
+                "foo.install:1 decodes or evaluates hidden text: post_install() { echo $(echo aGk= | base64 -d); }",
+                "A source comes from github.com/other, but the project website is github.com/real: a different account.",
+                "A source comes from paste.example, an address or file-sharing site, not a project host.",
+                "2 checksum(s) are SKIP for files that are not a git checkout: those downloads are not verified.",
+            ]
+        );
         let git = "\n──── PKGBUILD ────\nsource=(\"git+https://github.com/real/foo.git\")\nsha256sums=('SKIP')\n";
         assert!(review_flags(git, "https://github.com/real/foo").is_empty());
         // ASCII word boundaries: a non-ASCII letter next to curl does not hide it
         assert!(!review_flags("\n──── PKGBUILD ────\nécurl x\n", "").is_empty());
+    }
+
+    #[test]
+    fn source_hosts_and_extra_files() {
+        let recipe = "\n──── PKGBUILD ────\nsource=(\"https://dl.foo.example/a\" \"https://evil.example/b\" \"https://evil.example/c\")\n\
+                      \n──── fix.patch ────\n\n──── helper.sh ────\n\n──── LICENSE ────\n";
+        assert_eq!(
+            review_flags(recipe, "https://www.foo.example"),
+            ["Extra files besides PKGBUILD: helper.sh. Read each one.", "A source comes from evil.example, but the project website is foo.example."]
+        );
+        // A project hosted on a forge says nothing about where its files come from.
+        assert_eq!(review_flags(recipe, "https://github.com/real/foo").len(), 1);
     }
 
     #[test]

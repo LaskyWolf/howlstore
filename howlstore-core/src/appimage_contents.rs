@@ -1,6 +1,7 @@
 //! What an AppImage says about itself: the menu entry and the icon inside its SquashFS image. The file is only read,
 //! never run, and everything in it comes from its publisher: sizes are limited and text is cleaned.
 
+use crate::appimage::{is_elf64_le, le_number};
 use crate::launchers::{complete_base_name, launcher_program};
 use backhand::{FilesystemReader, InnerNode, SquashfsFileReader};
 use std::collections::HashMap;
@@ -53,11 +54,10 @@ pub(crate) fn entry_value(text: &str, key: &str) -> String {
 fn payload_offset(file: &mut File) -> Option<u64> {
     let mut head = [0u8; 64];
     file.read_exact(&mut head).ok()?;
-    if &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 {
-        return None; // 64-bit, little endian only
+    if !is_elf64_le(&head) {
+        return None;
     }
-    let number = |at: usize, size: usize| head[at..at + size].iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b));
-    let offset = number(0x28, 8).checked_add(number(0x3A, 2) * number(0x3C, 2))?;
+    let offset = le_number(&head, 0x28, 8).checked_add(le_number(&head, 0x3A, 2) * le_number(&head, 0x3C, 2))?;
     let mut start = [0u8; 8];
     file.seek(SeekFrom::Start(offset)).ok()?;
     file.read_exact(&mut start).ok()?;
@@ -129,31 +129,74 @@ fn folder_names(name: &str, desktop_id: &str, exec: &str, window_class: &str, ic
     names
 }
 
-fn read(path: &Path) -> Option<Contents> {
+/// The SquashFS image inside an AppImage file.
+fn open_image(path: &Path) -> Option<FilesystemReader<'static>> {
     let mut file = File::open(path).ok()?;
     let offset = payload_offset(&mut file)?;
     file.rewind().ok()?;
-    let image = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset).ok()?;
-    let mut nodes = HashMap::new();
-    for node in image.files() {
-        match &node.inner {
-            InnerNode::File(file) => nodes.insert(node.fullpath.as_path(), Node::File(file)),
-            InnerNode::Symlink(link) => nodes.insert(node.fullpath.as_path(), Node::Link(link.link.as_path())),
-            _ => None,
-        };
+    FilesystemReader::from_reader_with_offset(BufReader::new(file), offset).ok()
+}
+
+/// The image's files and links by path, and the reader that gives their bytes.
+struct Image<'a, 'b> {
+    reader: &'a FilesystemReader<'b>,
+    nodes: HashMap<&'a Path, Node<'a>>,
+}
+
+impl<'a, 'b> Image<'a, 'b> {
+    fn new(reader: &'a FilesystemReader<'b>) -> Self {
+        let mut nodes = HashMap::new();
+        for node in reader.files() {
+            match &node.inner {
+                InnerNode::File(file) => nodes.insert(node.fullpath.as_path(), Node::File(file)),
+                InnerNode::Symlink(link) => nodes.insert(node.fullpath.as_path(), Node::Link(link.link.as_path())),
+                _ => None,
+            };
+        }
+        Self { reader, nodes }
     }
-    let content = |path: &Path, limit: u64| -> Option<Vec<u8>> {
-        let file = resolve(&nodes, path)?;
+
+    /// The bytes of the file a path names; `None` when it is missing or larger than `limit`.
+    fn content(&self, path: &Path, limit: u64) -> Option<Vec<u8>> {
+        let file = resolve(&self.nodes, path)?;
         if file.file_len() as u64 > limit {
             return None;
         }
         let mut bytes = Vec::new();
-        image.file(file).reader().take(limit).read_to_end(&mut bytes).ok()?;
+        self.reader.file(file).reader().take(limit).read_to_end(&mut bytes).ok()?;
         Some(bytes)
-    };
-    let top = |p: &&&Path| p.parent() == Some(Path::new("/"));
-    let desktop = nodes.keys().filter(top).filter(|p| p.extension().is_some_and(|e| e == "desktop")).min()?;
-    let entry = String::from_utf8_lossy(&content(desktop, MAX_ENTRY)?).into_owned();
+    }
+
+    /// The menu entry: the first .desktop file at the top of the image.
+    fn menu_entry(&self) -> Option<&'a Path> {
+        let top_desktop = |p: &&Path| p.parent() == Some(Path::new("/")) && p.extension().is_some_and(|e| e == "desktop");
+        self.nodes.keys().copied().filter(top_desktop).min()
+    }
+
+    /// Every picture named like the icon (at most 32), and the one AppImage tools use. The best usable one wins; on a
+    /// tie, the first.
+    fn best_icon(&self, icon_name: &str) -> Option<(Vec<u8>, &'static str)> {
+        let named = |p: &&Path| p.extension().is_some_and(|e| e == "png" || e == "svg") && p.file_stem().is_some_and(|stem| *stem == *icon_name);
+        let mut pictures: Vec<&Path> = self.nodes.keys().copied().filter(named).collect();
+        pictures.sort();
+        pictures.truncate(32);
+        pictures.push(Path::new("/.DirIcon"));
+        let mut best = 0;
+        let mut icon = None;
+        for bytes in pictures.into_iter().filter_map(|p| self.content(p, MAX_ICON)) {
+            if let Some((kind, score)) = icon_kind(&bytes).filter(|(_, score)| *score > best) {
+                (best, icon) = (score, Some((bytes, kind)));
+            }
+        }
+        icon
+    }
+}
+
+fn read(path: &Path) -> Option<Contents> {
+    let reader = open_image(path)?;
+    let image = Image::new(&reader);
+    let desktop = image.menu_entry()?;
+    let entry = String::from_utf8_lossy(&image.content(desktop, MAX_ENTRY)?).into_owned();
     let value = |key: &str, limit: usize| clean(&entry_value(&entry, key), limit);
     let name = value("Name", 60); // Also the name of a downloaded update, so it must fit a file name
     if name.is_empty() {
@@ -161,23 +204,6 @@ fn read(path: &Path) -> Option<Contents> {
     }
     let desktop_id = clean(&complete_base_name(&desktop.to_string_lossy()), 200);
     let (class, icon_name) = (value("StartupWMClass", 200), value("Icon", 200));
-
-    // Every picture named like the icon, and the one AppImage tools use. The best usable one wins.
-    let mut pictures: Vec<&Path> = nodes
-        .keys()
-        .copied()
-        .filter(|p| p.extension().is_some_and(|e| e == "png" || e == "svg") && p.file_stem().is_some_and(|stem| *stem == *icon_name))
-        .collect();
-    pictures.sort();
-    pictures.truncate(32);
-    pictures.push(Path::new("/.DirIcon"));
-    let mut best = 0;
-    let mut icon = None;
-    for bytes in pictures.into_iter().filter_map(|p| content(p, MAX_ICON)) {
-        if let Some((kind, score)) = icon_kind(&bytes).filter(|(_, score)| *score > best) {
-            (best, icon) = (score, Some((bytes, kind)));
-        }
-    }
     Some(Contents {
         names: folder_names(&name, &desktop_id, &entry_value(&entry, "Exec"), &class, &icon_name),
         name,
@@ -185,7 +211,7 @@ fn read(path: &Path) -> Option<Contents> {
         categories: value("Categories", 300),
         version: value("X-AppImage-Version", 60),
         window_class: if class.is_empty() { desktop_id } else { class }, // Wayland windows usually carry the entry's ID
-        icon,
+        icon: image.best_icon(&icon_name),
     })
 }
 
@@ -247,6 +273,14 @@ pub(crate) mod tests {
             let _ = read_contents(&path);
         }
         std::fs::write(&path, &bytes[..100]).unwrap();
+        assert_eq!(read_contents(&path), None);
+    }
+
+    #[test]
+    fn an_entry_without_a_name_says_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("a.AppImage");
+        write_app_image(&path, " ");
         assert_eq!(read_contents(&path), None);
     }
 

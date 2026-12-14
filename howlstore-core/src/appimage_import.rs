@@ -59,40 +59,14 @@ fn save(path: &Path, fill: impl FnOnce(&mut File) -> Result<(), String>) -> Resu
 /// and adds `<data_root>/applications/howl-store-<sha256>.desktop`. The source file is left in place. `data_root` is
 /// the user's data folder, usually ~/.local/share. Returns the copy's path.
 pub fn import_app_image(file: &Path, data_root: &Path) -> Result<PathBuf, String> {
-    let mut source = File::open(file).map_err(message)?;
-    let mut header = Vec::with_capacity(16);
-    (&mut source).take(16).read_to_end(&mut header).map_err(message)?;
-    if header.len() < 16 || &header[..4] != b"\x7fELF" || &header[8..10] != b"AI" || (header[10] != 1 && header[10] != 2) {
-        return Err("This file is not a type 1 or type 2 AppImage. Select an AppImage from its publisher.".into());
-    }
+    check_app_image_header(file)?;
     let id = hex(&digest_file(file).ok_or("Could not read the whole AppImage.")?);
     let title = clean(&complete_base_name(&file.to_string_lossy()), 200);
-    let (folder, desktop_dir) = (app_dir(data_root), data_root.join("applications"));
-    if data_root.to_string_lossy().contains(['\n', '\r']) {
-        return Err("The application data path contains unsupported characters.".into());
-    }
-    if fs::create_dir_all(&folder).is_err() || fs::create_dir_all(&desktop_dir).is_err() {
-        return Err("Cannot create the app or launcher folder.".into());
-    }
-    let dest = folder.join(format!("{id}.AppImage"));
-    let launcher = launcher_path(data_root, &id);
-    if dest.exists() || launcher.exists() {
-        return Err("This AppImage is already imported, or its destination already exists.".into());
-    }
+    let dest = prepare_destination(data_root, &id)?;
     // The copy is checked against the hash the id was made from: a file that changed while it was read is not imported.
     let mut source = File::open(file).map_err(message)?;
     save(&dest, |copy| {
-        let mut hash = Sha256::new();
-        let mut chunk = vec![0u8; 1024 * 1024];
-        loop {
-            let read = source.read(&mut chunk).map_err(message)?;
-            if read == 0 {
-                break;
-            }
-            hash.update(&chunk[..read]);
-            copy.write_all(&chunk[..read]).map_err(message)?;
-        }
-        if hex(&hash.finalize()) != id {
+        if copy_hashing(&mut source, copy)? != id {
             return Err("The source file changed during import. Try again.".into());
         }
         Ok(())
@@ -107,6 +81,48 @@ pub fn import_app_image(file: &Path, data_root: &Path) -> Result<PathBuf, String
         return Err("Cannot save the launcher. The imported copy was removed.".into());
     }
     Ok(dest)
+}
+
+/// Type 1 and type 2 AppImages are ELF files with "AI" and their type (1 or 2) at byte 8.
+fn check_app_image_header(file: &Path) -> Result<(), String> {
+    let mut header = Vec::with_capacity(16);
+    File::open(file).map_err(message)?.take(16).read_to_end(&mut header).map_err(message)?;
+    let app_image = header.len() == 16 && header.starts_with(b"\x7fELF") && &header[8..10] == b"AI" && matches!(header[10], 1 | 2);
+    if !app_image {
+        return Err("This file is not a type 1 or type 2 AppImage. Select an AppImage from its publisher.".into());
+    }
+    Ok(())
+}
+
+/// Creates the app and launcher folders and returns the path of the copy. Refused: a data folder whose path cannot
+/// go on one line of a launcher, and an AppImage whose copy or launcher already exists.
+fn prepare_destination(data_root: &Path, id: &str) -> Result<PathBuf, String> {
+    if data_root.to_string_lossy().contains(['\n', '\r']) {
+        return Err("The application data path contains unsupported characters.".into());
+    }
+    let folder = app_dir(data_root);
+    if fs::create_dir_all(&folder).is_err() || fs::create_dir_all(data_root.join("applications")).is_err() {
+        return Err("Cannot create the app or launcher folder.".into());
+    }
+    let dest = folder.join(format!("{id}.AppImage"));
+    if dest.exists() || launcher_path(data_root, id).exists() {
+        return Err("This AppImage is already imported, or its destination already exists.".into());
+    }
+    Ok(dest)
+}
+
+/// Copies everything left in `source` to `copy` and returns its SHA-256 in hex.
+fn copy_hashing(source: &mut File, copy: &mut File) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    let mut chunk = vec![0u8; 1024 * 1024];
+    loop {
+        let read = source.read(&mut chunk).map_err(message)?;
+        if read == 0 {
+            return Ok(hex(&hash.finalize()));
+        }
+        hash.update(&chunk[..read]);
+        copy.write_all(&chunk[..read]).map_err(message)?;
+    }
 }
 
 /// The launcher of an AppImage whose contents say nothing. Older versions of the store wrote only this, without DESCRIBED.
@@ -131,27 +147,34 @@ fn remove_icons(data_root: &Path, id: &str) {
 fn describe(dest: &Path, title: &str, id: &str, data_root: &Path) -> Result<(), String> {
     let entry = match read_contents(dest) {
         None => plain_entry(title, dest, id),
-        Some(Contents { name, comment, categories, version, window_class, icon, .. }) => {
-            let icon = icon.and_then(|(bytes, kind)| {
-                let path = app_dir(data_root).join(format!("{id}.{kind}"));
-                save(&path, |file| file.write_all(&bytes).map_err(message)).ok().map(|()| path.to_string_lossy().into_owned())
-            });
-            let mut entry = plain_entry(&name, dest, id);
-            if let Some(icon) = icon {
-                entry = entry.replacen("Icon=application-x-executable", &format!("Icon={}", icon.replace('\\', r"\\")), 1);
-            }
-            if !categories.is_empty() {
-                entry = entry.replacen("Categories=Utility;", &format!("Categories={categories}"), 1);
-            }
-            for (key, value) in [("Comment", comment), ("StartupWMClass", window_class), ("X-AppImage-Version", version)] {
-                if !value.is_empty() {
-                    entry += &format!("{key}={value}\n");
-                }
-            }
-            entry
-        }
+        Some(contents) => described_entry(contents, dest, id, data_root),
     };
     save(&launcher_path(data_root, id), |desktop| desktop.write_all((entry + DESCRIBED).as_bytes()).map_err(message))
+}
+
+/// The launcher built from what the AppImage says about itself; its icon is saved next to the copy.
+fn described_entry(contents: Contents, dest: &Path, id: &str, data_root: &Path) -> String {
+    let Contents { name, comment, categories, version, window_class, icon, .. } = contents;
+    let mut entry = plain_entry(&name, dest, id);
+    if let Some(icon) = icon.and_then(|(bytes, kind)| save_icon(data_root, id, &bytes, kind)) {
+        entry = entry.replacen("Icon=application-x-executable", &format!("Icon={}", icon.replace('\\', r"\\")), 1);
+    }
+    if !categories.is_empty() {
+        entry = entry.replacen("Categories=Utility;", &format!("Categories={categories}"), 1);
+    }
+    for (key, value) in [("Comment", comment), ("StartupWMClass", window_class), ("X-AppImage-Version", version)] {
+        if !value.is_empty() {
+            entry += &format!("{key}={value}\n");
+        }
+    }
+    entry
+}
+
+/// Saves an icon as `<id>.<kind>` beside the imported copies; its path, or `None` when it could not be written.
+fn save_icon(data_root: &Path, id: &str, bytes: &[u8], kind: &str) -> Option<String> {
+    let path = app_dir(data_root).join(format!("{id}.{kind}"));
+    save(&path, |file| file.write_all(bytes).map_err(message)).ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// Imported AppImages whose launcher is still the one an older version of the store wrote. A launcher the user changed
@@ -176,20 +199,28 @@ pub fn describe_imported(data_root: &Path) {
 /// Removes an AppImage and its launcher, which is only deleted inside `home`. An imported copy is deleted with its icon;
 /// a file the user keeps elsewhere goes to the trash through `trash`.
 pub fn remove_app_image(path: &Path, launcher: &Path, data_root: &Path, home: &Path, trash: impl Fn(&Path) -> bool) -> Result<(), String> {
-    let plain = |p: &Path| p.is_absolute() && !p.components().any(|part| part == std::path::Component::ParentDir);
-    let is_desktop = launcher.extension().is_some_and(|e| e == "desktop");
-    let imported = plain(path) && path.parent() == Some(app_dir(data_root).as_path());
-    let removed = if imported { fs::remove_file(path).is_ok() } else { plain(path) && trash(path) };
+    let imported = plain_path(path) && path.parent() == Some(app_dir(data_root).as_path());
+    let removed = if imported { fs::remove_file(path).is_ok() } else { plain_path(path) && trash(path) };
     if !removed {
         return Err(format!("The file could not be deleted: {}", path.display()));
     }
     if imported {
         remove_icons(data_root, &complete_base_name(&path.to_string_lossy()));
     }
-    if plain(launcher) && is_desktop && launcher.starts_with(home) {
+    if removable_launcher(launcher, home) {
         let _ = fs::remove_file(launcher);
     }
     Ok(())
+}
+
+/// An absolute path without "..", so it cannot climb out of the folder it names.
+fn plain_path(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|part| part == std::path::Component::ParentDir)
+}
+
+/// A launcher the store may delete: a plain path to a .desktop file inside `home`.
+fn removable_launcher(launcher: &Path, home: &Path) -> bool {
+    plain_path(launcher) && launcher.extension().is_some_and(|e| e == "desktop") && launcher.starts_with(home)
 }
 
 /// Imports a newer file of an imported AppImage and removes the old copy and its launcher; the old one stays when the
@@ -338,6 +369,29 @@ mod tests {
         assert!(remove_app_image(&climbing, &outside, &root, &home, |_| true).is_err());
         remove_app_image(&kept, &home.join("../other.desktop"), &root, &home, |_| true).unwrap();
         assert!(kept.exists() && outside.exists());
+        // Inside home, only a .desktop file is deleted
+        let (launcher, other) = (home.join("own.desktop"), home.join("own.txt"));
+        fs::write(&launcher, "x").unwrap();
+        fs::write(&other, "x").unwrap();
+        remove_app_image(&kept, &other, &root, &home, |_| true).unwrap();
+        assert!(other.exists());
+        remove_app_image(&kept, &launcher, &root, &home, |_| true).unwrap();
+        assert!(!launcher.exists());
+        // A relative path is neither deleted nor trashed
+        assert!(remove_app_image(Path::new("Own.AppImage"), &launcher, &root, &home, |_| true).is_err());
+    }
+
+    #[test]
+    fn import_refuses_a_data_path_with_line_breaks() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Foo.AppImage");
+        fake_app_image(&source);
+        let root = temp.path().join("bad\ndata");
+        assert_eq!(import_app_image(&source, &root).unwrap_err(), "The application data path contains unsupported characters.");
+        assert!(!root.exists());
+        let short = temp.path().join("short.AppImage");
+        fs::write(&short, b"\x7fELF\0\0\0\0AI\x02").unwrap();
+        assert!(import_app_image(&short, &temp.path().join("data")).unwrap_err().contains("not a type 1 or type 2"));
     }
 
     #[test]
