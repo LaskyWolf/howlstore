@@ -223,7 +223,8 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
     // Like the menu: one row per application. A package with several launchers gets one row under its own name.
     let mut by_package: BTreeMap<&str, Vec<&Launcher>> = BTreeMap::new();
     for launcher in launchers {
-        if launcher.flatpak {
+        // A copy of a Flatpak's launcher (e.g. in ~/.local/share/applications) is still that Flatpak
+        if launcher.flatpak || apps.iter().any(|a| a.source == "Flatpak" && a.id == launcher.id) {
             describe_flatpak(&mut apps, launcher);
             continue;
         }
@@ -446,5 +447,14 @@ mod tests {
         assert_eq!((installed.apps[0].name.as_str(), installed.apps[0].version.as_str()), ("kdegames", "1-1")); // Two launchers: the package name
         assert_eq!((installed.apps[2].path.as_str(), installed.apps[2].scope.as_str()), ("/home/me/Tool.AppImage", "user"));
         assert!(installed.native.contains("kcalc") && installed.problems.is_empty());
+    }
+
+    #[test]
+    fn user_copy_of_a_flatpak_launcher_is_the_flatpak() {
+        let data = tempfile::tempdir().unwrap();
+        let copy = "/home/me/.local/share/applications/org.kde.krita.desktop";
+        let installed = load_installed(&Fake, &[launcher("org.kde.krita", copy, "flatpak run org.kde.krita", false)], data.path(), Path::new("/home/me"), Family::Arch);
+        let rows: Vec<(&str, &str, &str)> = installed.apps.iter().map(|a| (a.id.as_str(), a.source.as_str(), a.launcher.as_str())).collect();
+        assert_eq!(rows, [("org.kde.krita", "Flatpak", copy)]);
     }
 }
