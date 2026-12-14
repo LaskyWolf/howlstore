@@ -1,7 +1,7 @@
 //! One catalogue entry per app across Flathub, the pacman repos and the AUR: entries that are the same app are folded
 //! together and every package stays listed separately.
 
-use crate::catalog::{json_str, letter_or_number, normalize_component_id, CatalogApp, MetadataOrigin, Source};
+use crate::catalog::{json_str, letter_or_number, normalize_component_id, CatalogApp, MetadataOrigin, Package, Source};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -87,41 +87,49 @@ pub fn project_key(homepage: &str) -> String {
 /// and the owner on code forges.
 pub fn identity_tokens(url: &str) -> HashSet<String> {
     let project = project_key(url);
-    let mut tokens = HashSet::from([project.clone()]);
     let host = host_and_path(url).map(|(host, _)| host).unwrap_or_default();
+    let publisher = publisher_name(&project, &host).map(|name| format!("name:{name}"));
+    let mut tokens: HashSet<String> = std::iter::once(project).chain(publisher).collect();
+    tokens.remove("");
+    tokens
+}
+
+/// Who publishes a project: the owner on code forges, else the label left of the site's ending ("appflowy" in
+/// appflowy.com, "shmmodbus" in shmmodbus.github.io). `None` for hosts with fewer than two labels.
+fn publisher_name(project: &str, host: &str) -> Option<String> {
+    // Endings that many unrelated sites share, so the publisher is the label before them.
+    const SHARED_ENDINGS: [&str; 16] = [
+        "github.io",
+        "gitlab.io",
+        "sourceforge.net",
+        "sourceforge.io",
+        "itch.io",
+        "codeberg.page",
+        "netlify.app",
+        "vercel.app",
+        "pages.dev",
+        "readthedocs.io",
+        "co.uk",
+        "org.uk",
+        "com.br",
+        "com.au",
+        "co.jp",
+        "com.cn",
+    ];
     let mut labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
     if labels.first() == Some(&"www") {
         labels.remove(0);
     }
-    if labels.len() >= 2 {
-        const HOSTING_SUFFIXES: [&str; 10] = [
-            "github.io",
-            "gitlab.io",
-            "sourceforge.net",
-            "sourceforge.io",
-            "itch.io",
-            "codeberg.page",
-            "netlify.app",
-            "vercel.app",
-            "pages.dev",
-            "readthedocs.io",
-        ];
-        const TWO_PART_ENDINGS: [&str; 6] = ["co.uk", "org.uk", "com.br", "com.au", "co.jp", "com.cn"];
-        let ending = labels[labels.len() - 2..].join(".");
-        let mut sections = project.split('/');
-        let forge = sections.next().unwrap_or("");
-        if !forge.is_empty() && project.contains('/') {
-            tokens.insert(format!("name:{}", sections.next().unwrap_or(""))); // forge owner
-        } else if HOSTING_SUFFIXES.contains(&ending.as_str()) || TWO_PART_ENDINGS.contains(&ending.as_str()) {
-            if labels.len() >= 3 {
-                tokens.insert(format!("name:{}", labels[labels.len() - 3]));
-            }
-        } else {
-            tokens.insert(format!("name:{}", labels[labels.len() - 2]));
-        }
+    if labels.len() < 2 {
+        return None;
     }
-    tokens.remove("");
-    tokens
+    // project_key gave "host/owner/repo" for a forge.
+    if let Some((_, rest)) = project.split_once('/').filter(|(forge, _)| !forge.is_empty()) {
+        return Some(rest.split('/').next().unwrap_or("").to_string());
+    }
+    let ending = labels[labels.len() - 2..].join(".");
+    let from_end = if SHARED_ENDINGS.contains(&ending.as_str()) { 3 } else { 2 };
+    labels.len().checked_sub(from_end).map(|i| labels[i].to_string())
 }
 
 fn app_identity_tokens(app: &CatalogApp) -> HashSet<String> {
@@ -165,30 +173,34 @@ fn provides(app: &CatalogApp, source: Source) -> bool {
 /// Keeps the richer metadata of the two and lists both entries' packages.
 fn absorb(target: &mut CatalogApp, other: &CatalogApp) {
     target.packages.extend(other.packages.iter().cloned());
+    take_longer_description(target, other);
+    for (mine, theirs) in [(&mut target.summary, &other.summary), (&mut target.icon_path, &other.icon_path), (&mut target.homepage, &other.homepage)] {
+        if mine.is_empty() {
+            mine.clone_from(theirs);
+        }
+    }
+    push_missing(&mut target.links, &other.links);
+    push_missing(&mut target.categories, &other.categories);
+}
+
+/// The longer description wins, with its screenshots when it has any.
+fn take_longer_description(target: &mut CatalogApp, other: &CatalogApp) {
     // Lengths in UTF-16 units, as Qt counts them.
-    if other.origin != MetadataOrigin::None && other.description.encode_utf16().count() > target.description.encode_utf16().count() {
-        target.description = other.description.clone();
-        if !other.screenshots.is_empty() {
-            target.screenshots = other.screenshots.clone();
-        }
+    let longer = other.description.encode_utf16().count() > target.description.encode_utf16().count();
+    if other.origin == MetadataOrigin::None || !longer {
+        return;
     }
-    if target.summary.is_empty() {
-        target.summary = other.summary.clone();
+    target.description.clone_from(&other.description);
+    if !other.screenshots.is_empty() {
+        target.screenshots.clone_from(&other.screenshots);
     }
-    if target.icon_path.is_empty() {
-        target.icon_path = other.icon_path.clone();
-    }
-    if target.homepage.is_empty() {
-        target.homepage = other.homepage.clone();
-    }
-    for link in &other.links {
-        if !target.links.contains(link) {
-            target.links.push(link.clone());
-        }
-    }
-    for category in &other.categories {
-        if !target.categories.contains(category) {
-            target.categories.push(category.clone());
+}
+
+/// Appends the items of `other` that `list` lacks, in order.
+fn push_missing<T: Clone + PartialEq>(list: &mut Vec<T>, other: &[T]) {
+    for item in other {
+        if !list.contains(item) {
+            list.push(item.clone());
         }
     }
 }
@@ -200,11 +212,47 @@ enum Rule {
     Homepage,
 }
 
+impl Rule {
+    /// The word in "rule: package -> entry" review lines.
+    fn label(self) -> &'static str {
+        match self {
+            Rule::Name => "name",
+            Rule::Homepage => "project",
+            Rule::Override => "override",
+        }
+    }
+
+    fn counter(self, count: &mut MergeStats) -> &mut usize {
+        match self {
+            Rule::Name => &mut count.by_name,
+            Rule::Homepage => &mut count.by_homepage,
+            Rule::Override => &mut count.by_override,
+        }
+    }
+}
+
 /// Folds entries that are the same app into one entry; every package stays listed separately.
 pub fn merge_catalog(apps: Vec<CatalogApp>, overrides: &MergeOverrides) -> (Vec<CatalogApp>, MergeStats) {
     let mut count = MergeStats::default();
+    let (merged, loose) = merge_same_ids(apps, &mut count);
+    let mut merged = merge_desktop_file_names(merged, &mut count);
+    let index = Index::new(&merged);
+    for app in loose {
+        place_loose(app, &mut merged, &index, overrides, &mut count);
+    }
+    for app in &mut merged {
+        app.packages.sort_by_key(|p| source_rank(p.source)); // stable
+        let sources: HashSet<Source> = app.packages.iter().map(|p| p.source).collect();
+        if sources.len() > 1 {
+            count.multi_source += 1;
+        }
+    }
+    (merged, count)
+}
 
-    // Rule 1: entries with metadata and the same AppStream ID are one app.
+/// Rule 1: entries with metadata and the same AppStream ID are one app. Returns the metadata entries and, apart, the
+/// entries without metadata.
+fn merge_same_ids(apps: Vec<CatalogApp>, count: &mut MergeStats) -> (Vec<CatalogApp>, Vec<CatalogApp>) {
     let (mut merged, mut loose) = (Vec::<CatalogApp>::new(), Vec::<CatalogApp>::new());
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for app in apps {
@@ -218,9 +266,12 @@ pub fn merge_catalog(apps: Vec<CatalogApp>, overrides: &MergeOverrides) -> (Vec<
             merged.push(app);
         }
     }
+    (merged, loose)
+}
 
-    // Rule 3 between two metadata entries: Arch names many apps after their desktop file (obsidian.desktop) where
-    // Flathub uses reverse DNS (md.obsidian.Obsidian). Same name, same project and complementary sources make one app.
+/// Rule 3 between two metadata entries: Arch names many apps after their desktop file (obsidian.desktop) where
+/// Flathub uses reverse DNS (md.obsidian.Obsidian). Same name, same project and complementary sources make one app.
+fn merge_desktop_file_names(mut merged: Vec<CatalogApp>, count: &mut MergeStats) -> Vec<CatalogApp> {
     let mut flatpak_only_by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, app) in merged.iter().enumerate() {
         if provides(app, Source::Flatpak) && !provides(app, Source::Repo) {
@@ -229,109 +280,125 @@ pub fn merge_catalog(apps: Vec<CatalogApp>, overrides: &MergeOverrides) -> (Vec<
     }
     let mut absorbed: HashSet<usize> = HashSet::new();
     for i in 0..merged.len() {
-        if provides(&merged[i], Source::Flatpak) || !provides(&merged[i], Source::Repo) {
-            continue;
-        }
-        let project = app_identity_tokens(&merged[i]);
-        for &candidate in flatpak_only_by_name.get(&name_key(&merged[i].name)).into_iter().flatten() {
-            if absorbed.contains(&candidate) || provides(&merged[candidate], Source::Repo) || app_identity_tokens(&merged[candidate]).is_disjoint(&project) {
-                continue;
-            }
-            count.merges.push(format!("project: {} -> {}", merged[i].key, merged[candidate].name));
-            let other = merged[i].clone();
-            absorb(&mut merged[candidate], &other);
-            absorbed.insert(i);
-            count.by_homepage += 1;
-            break;
-        }
+        let repo_only = provides(&merged[i], Source::Repo) && !provides(&merged[i], Source::Flatpak);
+        let candidates = flatpak_only_by_name.get(&name_key(&merged[i].name));
+        let Some(twin) = repo_only.then(|| flatpak_twin(&merged, i, candidates)).flatten() else { continue };
+        count.merges.push(format!("project: {} -> {}", merged[i].key, merged[twin].name));
+        let other = merged[i].clone();
+        absorb(&mut merged[twin], &other);
+        absorbed.insert(i);
+        count.by_homepage += 1;
     }
-    if !absorbed.is_empty() {
-        merged = merged.into_iter().enumerate().filter(|(i, _)| !absorbed.contains(i)).map(|(_, app)| app).collect();
-        by_key = merged.iter().enumerate().map(|(i, app)| (app.key.clone(), i)).collect();
+    merged.into_iter().enumerate().filter(|(i, _)| !absorbed.contains(i)).map(|(_, app)| app).collect()
+}
+
+/// The first Flatpak-only candidate from the same project as `merged[i]`. A candidate that already took in a repo
+/// entry now provides Repo and is skipped, so each Flatpak entry takes in at most one.
+fn flatpak_twin(merged: &[CatalogApp], i: usize, candidates: Option<&Vec<usize>>) -> Option<usize> {
+    let project = app_identity_tokens(&merged[i]);
+    candidates.into_iter().flatten().copied().find(|&c| !provides(&merged[c], Source::Repo) && !app_identity_tokens(&merged[c]).is_disjoint(&project))
+}
+
+/// Lookups over the metadata entries, built once before the entries without metadata are placed.
+struct Index {
+    by_key: HashMap<String, usize>,
+    by_repo_package: HashMap<String, usize>,
+    by_flatpak_name: HashMap<String, Vec<usize>>,
+    by_display_name: HashMap<String, Vec<usize>>,
+}
+
+impl Index {
+    fn new(merged: &[CatalogApp]) -> Self {
+        let mut index = Index {
+            by_key: merged.iter().enumerate().map(|(i, app)| (app.key.clone(), i)).collect(),
+            by_repo_package: HashMap::new(),
+            by_flatpak_name: HashMap::new(),
+            by_display_name: HashMap::new(),
+        };
+        for (i, app) in merged.iter().enumerate() {
+            for package in app.packages.iter().filter(|p| p.source == Source::Repo) {
+                index.by_repo_package.insert(package.name.clone(), i);
+            }
+            for ending in app.packages.iter().filter_map(flatpak_name) {
+                index.by_flatpak_name.entry(ending).or_default().push(i);
+            }
+            index.by_display_name.entry(name_key(&app.name)).or_default().push(i);
+        }
+        index
     }
 
-    let mut by_repo_package: HashMap<String, usize> = HashMap::new();
-    let (mut by_flatpak_name, mut by_display_name): (HashMap<String, Vec<usize>>, HashMap<String, Vec<usize>>) = Default::default();
-    // Flatpak ID endings that name a role, not an app: com.spotify.Client is not the "client" package.
-    const GENERIC_ENDINGS: [&str; 13] =
-        ["client", "app", "desktop", "browser", "editor", "player", "studio", "launcher", "manager", "viewer", "tool", "tools", "gui"];
-    for (i, app) in merged.iter().enumerate() {
-        for package in &app.packages {
-            if package.source == Source::Repo {
-                by_repo_package.insert(package.name.clone(), i);
-            }
-            let ending = package.name.rsplit('.').next().unwrap_or("").to_lowercase();
-            if package.source == Source::Flatpak && ending.encode_utf16().count() >= 3 && !GENERIC_ENDINGS.contains(&ending.as_str()) {
-                by_flatpak_name.entry(ending).or_default().push(i);
-            }
-        }
-        by_display_name.entry(name_key(&app.name)).or_default().push(i);
-    }
-
-    for app in loose {
-        let name = app.packages.first().map(|p| p.name.clone()).unwrap_or_default();
-        if overrides.separate.contains(&name) {
-            merged.push(app);
-            continue;
-        }
-        let mut target: Option<(usize, Rule)> = None;
-        if let Some(id) = overrides.merge.get(&name) {
-            target = by_key.get(id).map(|&t| (t, Rule::Override));
-        }
-        // Rule 2: package-name rules (krita-git -> the app that ships the krita package).
-        let base = strip_variant_suffix(&name);
-        if target.is_none() && base != name {
-            if let Some(&t) = by_repo_package.get(&base) {
-                target = Some((t, Rule::Name));
-            }
-        }
-        // Rule 3: same name (display name or Flatpak ID ending) AND the same project (homepage, source code or
-        // bug tracker). Short names like "buzz" belong to many projects, so a name alone is not enough.
-        let mut same_name = by_display_name.get(&name_key(&base)).cloned().unwrap_or_default();
-        for &candidate in by_flatpak_name.get(&base).into_iter().flatten() {
+    /// Entries whose display name or Flatpak ID ending is `base`, display-name matches first.
+    fn same_name(&self, base: &str) -> Vec<usize> {
+        let mut same_name = self.by_display_name.get(&name_key(base)).cloned().unwrap_or_default();
+        for &candidate in self.by_flatpak_name.get(base).into_iter().flatten() {
             if !same_name.contains(&candidate) {
                 same_name.push(candidate);
             }
         }
-        if target.is_none() {
-            let project = identity_tokens(&app.homepage);
-            target = same_name.iter().find(|&&c| !app_identity_tokens(&merged[c]).is_disjoint(&project)).map(|&c| (c, Rule::Homepage));
-            if let (None, Some(&first), Some(Source::Aur)) = (target, same_name.first(), app.packages.first().map(|p| p.source)) {
-                count.near_misses.push(format!("{name} ~ {} ({} vs {})", merged[first].name, project_key(&app.homepage), project_key(&merged[first].homepage)));
-            }
-        }
-        if let Some((t, rule)) = target {
-            let label = match rule {
-                Rule::Name => "name",
-                Rule::Homepage => "project",
-                Rule::Override => "override",
-            };
-            count.merges.push(format!("{label}: {name} -> {}", merged[t].name));
-            absorb(&mut merged[t], &app);
-            *match rule {
-                Rule::Name => &mut count.by_name,
-                Rule::Homepage => &mut count.by_homepage,
-                Rule::Override => &mut count.by_override,
-            } += 1;
-            continue;
-        }
-        merged.push(app);
+        same_name
     }
+}
 
-    for app in &mut merged {
-        app.packages.sort_by_key(|p| source_rank(p.source)); // stable
-        let sources: HashSet<Source> = app.packages.iter().map(|p| p.source).collect();
-        if sources.len() > 1 {
-            count.multi_source += 1;
-        }
+/// The lower-case last part of a Flatpak ID when it can name an app: "spotify" in com.spotify.Spotify.
+fn flatpak_name(package: &Package) -> Option<String> {
+    // Flatpak ID endings that name a role, not an app: com.spotify.Client is not the "client" package.
+    const GENERIC_ENDINGS: [&str; 13] =
+        ["client", "app", "desktop", "browser", "editor", "player", "studio", "launcher", "manager", "viewer", "tool", "tools", "gui"];
+    if package.source != Source::Flatpak {
+        return None;
     }
-    (merged, count)
+    let ending = package.name.rsplit('.').next().unwrap_or("").to_lowercase();
+    (ending.encode_utf16().count() >= 3 && !GENERIC_ENDINGS.contains(&ending.as_str())).then_some(ending)
+}
+
+/// Folds an entry without metadata into the entry it belongs to, or lists it on its own.
+fn place_loose(app: CatalogApp, merged: &mut Vec<CatalogApp>, index: &Index, overrides: &MergeOverrides, count: &mut MergeStats) {
+    let name = app.packages.first().map(|p| p.name.clone()).unwrap_or_default();
+    let target = if overrides.separate.contains(&name) { None } else { find_target(&app, &name, merged, index, overrides, count) };
+    let Some((t, rule)) = target else {
+        merged.push(app);
+        return;
+    };
+    count.merges.push(format!("{}: {name} -> {}", rule.label(), merged[t].name));
+    absorb(&mut merged[t], &app);
+    *rule.counter(count) += 1;
+}
+
+/// The entry a package without metadata belongs to, and the rule that says so. Rules are tried in order: override,
+/// package name, then project.
+fn find_target(
+    app: &CatalogApp,
+    name: &str,
+    merged: &[CatalogApp],
+    index: &Index,
+    overrides: &MergeOverrides,
+    count: &mut MergeStats,
+) -> Option<(usize, Rule)> {
+    if let Some(&t) = overrides.merge.get(name).and_then(|id| index.by_key.get(id)) {
+        return Some((t, Rule::Override));
+    }
+    // Rule 2: package-name rules (krita-git -> the app that ships the krita package).
+    let base = strip_variant_suffix(name);
+    if let Some(&t) = index.by_repo_package.get(&base).filter(|_| base != name) {
+        return Some((t, Rule::Name));
+    }
+    // Rule 3: same name (display name or Flatpak ID ending) AND the same project (homepage, source code or
+    // bug tracker). Short names like "buzz" belong to many projects, so a name alone is not enough.
+    let same_name = index.same_name(&base);
+    let project = identity_tokens(&app.homepage);
+    if let Some(&t) = same_name.iter().find(|&&c| !app_identity_tokens(&merged[c]).is_disjoint(&project)) {
+        return Some((t, Rule::Homepage));
+    }
+    if let (Some(&first), Some(Source::Aur)) = (same_name.first(), app.packages.first().map(|p| p.source)) {
+        let other = &merged[first];
+        count.near_misses.push(format!("{name} ~ {} ({} vs {})", other.name, project_key(&app.homepage), project_key(&other.homepage)));
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::Package;
 
     fn app_stream(id: &str, name: &str, homepage: &str, package: Package) -> CatalogApp {
         CatalogApp {
@@ -393,9 +460,21 @@ mod tests {
         );
         assert_eq!(merged.len(), 5); // Krita, Notes, Buzz, plus the unrelated AUR "notes" and "buzz-appimage"
         let krita = &merged[0];
-        assert!(krita.packages.len() == 3 && krita.packages[0].source == Source::Repo && krita.packages[2].name == "krita-git");
-        assert!(stats.by_id == 1 && stats.by_name == 1 && stats.by_homepage == 1 && stats.near_misses.len() == 2 && stats.multi_source == 2);
+        assert_eq!(krita.packages.len(), 3);
+        assert_eq!((krita.packages[0].source, krita.packages[2].name.as_str()), (Source::Repo, "krita-git"));
+        assert_eq!((stats.by_id, stats.by_name, stats.by_homepage, stats.multi_source), (1, 1, 1, 2));
+        assert_eq!(stats.merges, ["name: krita-git -> Krita", "project: buzz-bin -> Buzz"]);
+        assert_eq!(
+            stats.near_misses,
+            [
+                "notes ~ Notes (github.com/someone-else/notes vs notes-one.example)",
+                "buzz-appimage ~ Buzz (github.com/block/buzz vs github.com/chidiwilliams/buzz)"
+            ]
+        );
+    }
 
+    #[test]
+    fn separate_override_keeps_entries_apart() {
         let keep_apart = MergeOverrides { separate: HashSet::from(["krita-git".to_string()]), ..Default::default() };
         let kept = merge_catalog(
             vec![
@@ -405,7 +484,10 @@ mod tests {
             &keep_apart,
         );
         assert_eq!(kept.0.len(), 2);
+    }
 
+    #[test]
+    fn desktop_file_name_meets_flathub_id() {
         let (two_ids, _) = merge_catalog(
             vec![
                 app_stream("md.obsidian.obsidian", "Obsidian", "https://obsidian.md", Package::new(Source::Flatpak, "md.obsidian.Obsidian", "flathub", "1")),
@@ -416,7 +498,7 @@ mod tests {
             &MergeOverrides::default(),
         );
         // other projects stay apart
-        assert!(two_ids.len() == 3 && two_ids[0].packages.len() == 2 && two_ids[0].packages[0].source == Source::Repo);
+        assert_eq!((two_ids.len(), two_ids[0].packages.len(), two_ids[0].packages[0].source), (3, 2, Source::Repo));
     }
 
     #[test]
@@ -433,6 +515,7 @@ mod tests {
             ],
             &overrides,
         );
-        assert!(merged.len() == 1 && stats.by_override == 1 && stats.merges == ["override: seafile-client -> Seafile"]);
+        assert_eq!((merged.len(), stats.by_override), (1, 1));
+        assert_eq!(stats.merges, ["override: seafile-client -> Seafile"]);
     }
 }
