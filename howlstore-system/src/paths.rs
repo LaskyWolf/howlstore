@@ -43,40 +43,49 @@ pub fn move_from_woofstore() {
     move_old_files(&xdg("XDG_CONFIG_HOME", ".config"), &data_home(), &xdg("XDG_CACHE_HOME", ".cache"));
 }
 
+/// True when anything moved. Every part runs, whatever the others did.
 fn move_old_files(config_home: &Path, data_home: &Path, cache_home: &Path) -> bool {
-    let mut moved = false;
     // The folder, then the file or folder inside it that also carries the application name
-    for (home, inner) in [(config_home, "WoofStore.conf"), (data_home, "WoofStore"), (cache_home, "WoofStore")] {
-        let (old, new) = (home.join("WoofStore"), home.join("HowlStore"));
-        if old.is_dir() && !new.exists() && fs::rename(&old, &new).is_ok() {
-            moved = true;
-            let renamed = inner.replace("WoofStore", "HowlStore");
-            if !new.join(&renamed).exists() {
-                let _ = fs::rename(new.join(inner), new.join(renamed));
-            }
-        }
+    let folders = [(config_home, "WoofStore.conf"), (data_home, "WoofStore"), (cache_home, "WoofStore")];
+    let moved_folders = folders.into_iter().filter(|(home, inner)| move_folder(home, inner)).count() > 0;
+    let moved_launchers = rename_launchers(&data_home.join("applications"));
+    let moved_links = rename_in_mimeapps(&config_home.join("mimeapps.list"));
+    moved_folders || moved_launchers || moved_links
+}
+
+/// Renames `home/WoofStore` to `home/HowlStore`, and `inner` inside it, unless HowlStore's already exist.
+fn move_folder(home: &Path, inner: &str) -> bool {
+    let (old, new) = (home.join("WoofStore"), home.join("HowlStore"));
+    if !old.is_dir() || new.exists() || fs::rename(&old, &new).is_err() {
+        return false;
     }
-    // AppImage launchers: new name, and their paths point into the moved folder
-    let Ok(entries) = fs::read_dir(data_home.join("applications")) else { return moved };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_prefix("woof-store-").and_then(|rest| rest.strip_suffix(".desktop")) else { continue };
-        let new = entry.path().with_file_name(format!("howl-store-{id}.desktop"));
-        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
-        let text = text.replace("/WoofStore/appimages/", "/HowlStore/appimages/").replace("X-WoofStore-AppImage=", "X-HowlStore-AppImage=");
-        if !new.exists() && fs::write(&new, text).is_ok() && fs::remove_file(entry.path()).is_ok() {
-            moved = true;
-        }
+    let renamed = inner.replace("WoofStore", "HowlStore");
+    if !new.join(&renamed).exists() {
+        let _ = fs::rename(new.join(inner), new.join(renamed));
     }
-    // Links and files that opened in WoofStore or in one of its AppImages open in the renamed launchers
-    let mime = config_home.join("mimeapps.list");
-    if let Ok(text) = fs::read_to_string(&mime) {
-        let renamed = text.replace("io.github.laskywolf.WoofStore.desktop", "io.github.laskywolf.HowlStore.desktop").replace("woof-store-", "howl-store-");
-        if renamed != text && fs::write(&mime, renamed).is_ok() {
-            moved = true;
-        }
-    }
-    moved
+    true
+}
+
+/// AppImage launchers get the new name, and their paths point into the moved folder.
+fn rename_launchers(applications: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(applications) else { return false };
+    entries.flatten().filter(|entry| rename_launcher(&entry.path())).count() > 0
+}
+
+fn rename_launcher(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let Some(id) = name.strip_prefix("woof-store-").and_then(|rest| rest.strip_suffix(".desktop")) else { return false };
+    let new = path.with_file_name(format!("howl-store-{id}.desktop"));
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    let text = text.replace("/WoofStore/appimages/", "/HowlStore/appimages/").replace("X-WoofStore-AppImage=", "X-HowlStore-AppImage=");
+    !new.exists() && fs::write(&new, text).is_ok() && fs::remove_file(path).is_ok()
+}
+
+/// Links and files that opened in WoofStore or in one of its AppImages open in the renamed launchers.
+fn rename_in_mimeapps(mime: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(mime) else { return false };
+    let renamed = text.replace("io.github.laskywolf.WoofStore.desktop", "io.github.laskywolf.HowlStore.desktop").replace("woof-store-", "howl-store-");
+    renamed != text && fs::write(mime, renamed).is_ok()
 }
 
 #[cfg(test)]
