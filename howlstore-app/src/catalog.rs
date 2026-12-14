@@ -136,6 +136,8 @@ struct Data {
     /// Apps with metadata, most popular first
     by_score: Vec<usize>,
     index: HashMap<String, usize>,
+    /// Flatpak app ID -> app with metadata, for the rankings, which list Flathub IDs
+    by_flatpak: HashMap<String, usize>,
 }
 
 impl Data {
@@ -145,7 +147,89 @@ impl Data {
         let mut by_score: Vec<usize> = (0..apps.len()).filter(|&i| apps[i].origin != MetadataOrigin::None).collect();
         by_score.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         let index = apps.iter().enumerate().map(|(i, a)| (a.key.clone(), i)).collect();
-        Data { apps, zero_vote, remotes, rankings, scores, groups, by_score, index }
+        let by_flatpak = apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.origin != MetadataOrigin::None)
+            .flat_map(|(i, a)| a.packages.iter().filter(|p| p.source == Source::Flatpak).map(move |p| (p.name.clone(), i)))
+            .collect();
+        Data { apps, zero_vote, remotes, rankings, scores, groups, by_score, index, by_flatpak }
+    }
+
+    /// Up to `limit` apps of a ranking, best first. Skips apps in `used` and adds the picks to it;
+    /// `needs_screenshot` skips apps without one.
+    fn ranked(&self, ids: &[String], limit: usize, needs_screenshot: bool, mut used: Option<&mut HashSet<usize>>) -> Vec<usize> {
+        let mut picks = Vec::new();
+        for &i in ids.iter().filter_map(|id| self.by_flatpak.get(id.as_str())) {
+            let seen = used.as_ref().is_some_and(|u| u.contains(&i));
+            if seen || (needs_screenshot && self.apps[i].screenshots.is_empty()) {
+                continue;
+            }
+            picks.push(i);
+            if let Some(u) = used.as_mut() {
+                u.insert(i);
+            }
+            if picks.len() == limit {
+                break;
+            }
+        }
+        picks
+    }
+
+    /// Up to 8 different app names that contain `wanted` (lowercase), most popular first.
+    fn suggestions(&self, wanted: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        if wanted.is_empty() {
+            return names;
+        }
+        for name in self.by_score.iter().map(|&i| self.apps[i].name.as_str()).filter(|n| n.to_lowercase().contains(wanted)) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            if names.len() == 8 {
+                break;
+            }
+        }
+        names
+    }
+}
+
+/// What one read of the app sources found.
+struct Loaded {
+    data: Data,
+    /// The sources that could not be read
+    failed: Vec<&'static str>,
+    metadata_missing: bool,
+    problems: String,
+    refresh_problem: &'static str,
+}
+
+/// Reads the app sources on the calling thread. `download` first fetches fresh Flatpak app lists.
+fn read_sources(download: bool) -> Loaded {
+    let cache = paths::cache();
+    let mut refresh_problem = "";
+    if download {
+        http::forget(&cache);
+        if let Err(e) = catalogue::refresh_flatpak_lists(&System, || flatpak_lists_checked(&paths::home())) {
+            eprintln!("howl-store: cannot refresh the Flatpak app lists: {e}");
+            refresh_problem = "The Flatpak app lists could not be updated. Check your connection, then refresh again.";
+        }
+    }
+    let (rankings, (found, problems), remotes) = std::thread::scope(|scope| {
+        let rankings = scope.spawn(|| load_rankings(&System, &cache));
+        let remotes = scope.spawn(|| flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default());
+        let found = catalogue::load(&System, &cache, &Language::from_environment());
+        (rankings.join().unwrap_or_default(), found, remotes.join().unwrap_or_default())
+    });
+    // The AUR cache is written by the load above
+    let zero_vote: HashMap<String, String> =
+        read_aur_cache(&cache.join("aur.bin")).unwrap_or_default().into_iter().filter(|e| !e.detailed()).map(|e| (e.name, e.version)).collect();
+    Loaded {
+        data: Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes), rankings),
+        failed: found.failed,
+        metadata_missing: found.os_metadata_missing,
+        problems: problems.join("\n"),
+        refresh_problem,
     }
 }
 
@@ -298,6 +382,13 @@ fn links_json(app: &CatalogApp) -> Vec<Value> {
         .collect()
 }
 
+/// The permissions section of an app page, from `flatpak info -M` output.
+fn permissions_json(manifest: &str) -> Value {
+    let rows: Vec<Value> = flatpak_permissions(manifest).iter().map(|p| json!({ "icon": p.icon, "name": p.name, "value": p.value })).collect();
+    let note = if rows.is_empty() { "This app asks for no special permissions." } else { "From the installed Flatpak. Permissions may differ in other versions." };
+    json!({ "note": note, "rows": rows })
+}
+
 /// The first paragraph of a description, at most 200 characters: the hover preview's extra line.
 fn first_paragraph(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
@@ -342,43 +433,71 @@ impl Snapshot {
         app.packages.iter().rev().find(|p| self.installed.has(p))
     }
 
-    fn search(&self, query: &str, source: &str, category: &str, sort: i32, apps_limit: i32, others_limit: i32) -> String {
+    /// The launcher file of an installed package: the Installed page's, else the app's desktop ID in the launcher folders.
+    fn launcher_file(&self, app: &CatalogApp, package: &Package) -> Option<PathBuf> {
+        let row = self.installed.rows.iter().find(|(id, _, launcher)| *id == package.name && !launcher.is_empty());
+        if let Some((_, _, launcher)) = row {
+            return Some(PathBuf::from(launcher));
+        }
+        if app.desktop_id.is_empty() {
+            return None;
+        }
+        installed::launcher_dirs().into_iter().map(|d| d.join(&app.desktop_id)).find(|p| p.is_file())
+    }
+
+    /// The apps a search considers, as indexes: by relevance (or popularity without a query), or by name when
+    /// `sort` is 1 (A to Z) or 2 (Z to A).
+    fn candidates(&self, query: &str, sort: i32) -> Vec<usize> {
         let d = &self.data;
-        let query = query.trim();
-        let wanted = match source {
-            "Repositories" => Some(Source::Repo),
-            "Flatpak" => Some(Source::Flatpak),
-            "AUR" => Some(Source::Aur),
-            _ => None,
-        };
         let mut candidates = if query.is_empty() { d.by_score.clone() } else { rank_search(&d.apps, query, &d.scores) };
         if sort > 0 {
             candidates.sort_by_cached_key(|&i| d.apps[i].name.to_lowercase());
-            if sort == 2 {
-                candidates.reverse();
-            }
         }
-        let (mut apps, mut others) = (Vec::new(), Vec::new());
-        for i in candidates {
-            let app = &d.apps[i];
-            if wanted.is_some_and(|s| !app.packages.iter().any(|p| p.source == s)) || (!category.is_empty() && d.groups[i] != category) {
-                continue;
-            }
-            if app.origin == MetadataOrigin::None { &mut others } else { &mut apps }.push(app);
+        if sort == 2 {
+            candidates.reverse();
         }
-        let mut extra = None;
-        if !query.is_empty() && category.is_empty() && matches!(wanted, None | Some(Source::Aur)) {
-            let listed = apps.iter().chain(&others).any(|a| a.packages.iter().any(|p| p.name == query));
-            if !listed {
-                extra = self.app(&format!("aur:{query}"));
-            }
+        candidates
+    }
+
+    /// Whether app `i` has a package from the `wanted` source and belongs to `category` (any when empty).
+    fn passes(&self, i: usize, wanted: Option<Source>, category: &str) -> bool {
+        let from_source = wanted.is_none_or(|s| self.data.apps[i].packages.iter().any(|p| p.source == s));
+        from_source && (category.is_empty() || self.data.groups[i] == category)
+    }
+
+    /// The AUR package without votes named exactly `query`, when the filters allow AUR and `shown` lacks it.
+    fn exact_aur(&self, query: &str, wanted: Option<Source>, category: &str, shown: &[usize]) -> Option<CatalogApp> {
+        if query.is_empty() || !category.is_empty() || !matches!(wanted, None | Some(Source::Aur)) {
+            return None;
         }
-        let mut other_rows: Vec<Value> = extra.iter().map(|a| self.summary(a)).collect();
-        other_rows.extend(others.iter().take(others_limit.max(0) as usize).map(|a| self.summary(a)));
-        other_rows.truncate(others_limit.max(0) as usize);
+        let listed = shown.iter().any(|&i| self.data.apps[i].packages.iter().any(|p| p.name == query));
+        if listed {
+            return None;
+        }
+        self.app(&format!("aur:{query}"))
+    }
+
+    fn search(&self, query: &str, source: &str, category: &str, sort: i32, apps_limit: i32, others_limit: i32) -> String {
+        let query = query.trim();
+        let wanted = source_filter(source);
+        let shown: Vec<usize> = self.candidates(query, sort).into_iter().filter(|&i| self.passes(i, wanted, category)).collect();
+        let extra = self.exact_aur(query, wanted, category, &shown);
+        // Apps without metadata are listed apart, as "other packages"
+        let (others, apps): (Vec<&CatalogApp>, Vec<&CatalogApp>) = shown.iter().map(|&i| &self.data.apps[i]).partition(|a| a.origin == MetadataOrigin::None);
+        let other_rows: Vec<Value> = extra.iter().chain(others.iter().copied()).take(others_limit.max(0) as usize).map(|a| self.summary(a)).collect();
         let app_rows: Vec<Value> = apps.iter().take(apps_limit.max(0) as usize).map(|a| self.summary(a)).collect();
         let result = json!({ "apps": app_rows, "appsTotal": apps.len(), "others": other_rows, "othersTotal": others.len() + usize::from(extra.is_some()) });
         result.to_string()
+    }
+}
+
+/// The source a search filters on, by the name the source menu shows; `None` for every source.
+fn source_filter(source: &str) -> Option<Source> {
+    match source {
+        "Repositories" => Some(Source::Repo),
+        "Flatpak" => Some(Source::Flatpak),
+        "AUR" => Some(Source::Aur),
+        _ => None,
     }
 }
 
@@ -404,48 +523,32 @@ impl qobject::Catalog {
         self.as_mut().set_loading(true);
         let thread = self.qt_thread();
         std::thread::spawn(move || {
-            let cache = paths::cache();
-            let mut refresh_problem = "";
-            if download {
-                http::forget(&cache);
-                if let Err(e) = catalogue::refresh_flatpak_lists(&System, || flatpak_lists_checked(&paths::home())) {
-                    eprintln!("howl-store: cannot refresh the Flatpak app lists: {e}");
-                    refresh_problem = "The Flatpak app lists could not be updated. Check your connection, then refresh again.";
-                }
-            }
-            let (rankings, (found, problems), remotes) = std::thread::scope(|scope| {
-                let rankings = scope.spawn(|| load_rankings(&System, &cache));
-                let remotes = scope.spawn(|| flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default());
-                let found = catalogue::load(&System, &cache, &Language::from_environment());
-                (rankings.join().unwrap_or_default(), found, remotes.join().unwrap_or_default())
-            });
-            // The AUR cache is written by the load above
-            let zero_vote: HashMap<String, String> =
-                read_aur_cache(&cache.join("aur.bin")).unwrap_or_default().into_iter().filter(|e| !e.detailed()).map(|e| (e.name, e.version)).collect();
-            let (missing, failed) = (found.os_metadata_missing, found.failed);
-            let data = Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes), rankings);
-            let problems = problems.join("\n");
-            let _ = thread.queue(move |mut catalog| {
-                catalog.as_mut().set_problems(QString::from(&problems));
-                if *catalog.ready() && catalogue::lost_a_source(&catalog.rust().failed, &failed) {
-                    eprintln!("howl-store: kept the catalogue that was shown: {problems}");
-                    refresh_problem = "Some app sources could not be read, so the apps shown are from before. Refresh again.";
-                } else {
-                    let offline = data.rankings.offline;
-                    catalog.as_mut().rust_mut().now.data = Arc::new(data);
-                    catalog.as_mut().rust_mut().failed = failed;
-                    catalog.as_mut().set_metadata_missing(missing);
-                    catalog.as_mut().set_offline(offline);
-                    catalog.as_mut().set_ready(true);
-                    catalog.as_mut().bump();
-                }
-                catalog.as_mut().set_refresh_problem(QString::from(refresh_problem));
-                catalog.as_mut().set_loading(false);
-                if std::mem::take(&mut catalog.as_mut().rust_mut().load_again) {
-                    catalog.load();
-                }
-            });
+            let loaded = read_sources(download);
+            let _ = thread.queue(move |catalog| catalog.show_loaded(loaded));
         });
+    }
+
+    /// Shows what a read found, unless it lost a source the shown catalogue has. Then runs a `load` asked for meanwhile.
+    fn show_loaded(mut self: Pin<&mut Self>, loaded: Loaded) {
+        let mut refresh_problem = loaded.refresh_problem;
+        self.as_mut().set_problems(QString::from(&loaded.problems));
+        if *self.ready() && catalogue::lost_a_source(&self.rust().failed, &loaded.failed) {
+            eprintln!("howl-store: kept the catalogue that was shown: {}", loaded.problems);
+            refresh_problem = "Some app sources could not be read, so the apps shown are from before. Refresh again.";
+        } else {
+            let offline = loaded.data.rankings.offline;
+            self.as_mut().rust_mut().now.data = Arc::new(loaded.data);
+            self.as_mut().rust_mut().failed = loaded.failed;
+            self.as_mut().set_metadata_missing(loaded.metadata_missing);
+            self.as_mut().set_offline(offline);
+            self.as_mut().set_ready(true);
+            self.as_mut().bump();
+        }
+        self.as_mut().set_refresh_problem(QString::from(refresh_problem));
+        self.as_mut().set_loading(false);
+        if std::mem::take(&mut self.as_mut().rust_mut().load_again) {
+            self.load();
+        }
     }
 
     fn set_installed(mut self: Pin<&mut Self>, json: &QString) {
@@ -489,30 +592,7 @@ impl qobject::Catalog {
     fn featured(&self) -> QString {
         let this = &self.rust().now;
         let d = &this.data;
-        let mut by_flatpak: HashMap<&str, usize> = HashMap::new();
-        for (i, app) in d.apps.iter().enumerate().filter(|(_, a)| a.origin != MetadataOrigin::None) {
-            for package in app.packages.iter().filter(|p| p.source == Source::Flatpak) {
-                by_flatpak.insert(&package.name, i);
-            }
-        }
-        let ranked = |ids: &[String], limit: usize, needs_screenshot: bool, used: &mut Option<HashSet<usize>>| {
-            let mut picks = Vec::new();
-            for id in ids {
-                let Some(&i) = by_flatpak.get(id.as_str()) else { continue };
-                if used.as_ref().is_some_and(|u| u.contains(&i)) || (needs_screenshot && d.apps[i].screenshots.is_empty()) {
-                    continue;
-                }
-                picks.push(i);
-                if let Some(u) = used.as_mut() {
-                    u.insert(i);
-                }
-                if picks.len() == limit {
-                    break;
-                }
-            }
-            picks
-        };
-        let mut carousel = ranked(&d.rankings.popular, 5, true, &mut None);
+        let mut carousel = d.ranked(&d.rankings.popular, 5, true, None);
         if carousel.is_empty() {
             // Never downloaded rankings: the most popular apps with screenshots
             carousel = d.by_score.iter().copied().filter(|&i| !d.apps[i].screenshots.is_empty()).take(5).collect();
@@ -523,11 +603,12 @@ impl qobject::Catalog {
             value["detail"] = json!(first_paragraph(&plain_description(&app.description)));
             value
         };
-        let mut used = Some(HashSet::new());
+        // An app shows in one section only
+        let mut used = HashSet::new();
         let r = &d.rankings;
         let sections: Vec<Value> = [("Trending", &r.trending), ("Popular", &r.popular), ("New", &r.added), ("Updated", &r.updated)]
             .into_iter()
-            .map(|(name, ids)| (name, ranked(ids, 20, false, &mut used)))
+            .map(|(name, ids)| (name, d.ranked(ids, 20, false, Some(&mut used))))
             .map(|(name, picks)| json!({ "name": name, "apps": picks.iter().map(|&i| tile(&d.apps[i])).collect::<Vec<_>>() }))
             .collect();
         let carousel: Vec<Value> = carousel.iter().map(|&i| this.summary(&d.apps[i])).collect();
@@ -535,21 +616,8 @@ impl qobject::Catalog {
     }
 
     fn suggest(&self, text: &QString) -> QString {
-        let d = &self.rust().now.data;
         let wanted = text.to_string().trim().to_lowercase();
-        let mut names: Vec<&str> = Vec::new();
-        if !wanted.is_empty() {
-            for &i in &d.by_score {
-                let name = d.apps[i].name.as_str();
-                if name.to_lowercase().contains(&wanted) && !names.contains(&name) {
-                    names.push(name);
-                    if names.len() == 8 {
-                        break;
-                    }
-                }
-            }
-        }
-        QString::from(&json!(names).to_string())
+        QString::from(&json!(self.rust().now.data.suggestions(&wanted)).to_string())
     }
 
     fn animation_factor(&self) -> f64 {
@@ -618,30 +686,40 @@ impl qobject::Catalog {
         Some(CatalogApp { key: key.into(), name: text("name"), summary, icon: text("icon"), homepage, ..Default::default() })
     }
 
-    fn load_extras(mut self: Pin<&mut Self>, key: &QString) {
+    fn load_extras(self: Pin<&mut Self>, key: &QString) {
         let key = key.to_string();
         if key.starts_with("installed:") {
-            self.as_mut().rust_mut().extras_key = key.clone();
-            self.as_mut().set_extras(QString::from("{}"));
-            let found = self.rust().now.installed.apps.iter().find(|r| Some(r["id"].as_str().unwrap_or("")) == key.strip_prefix("installed:")).cloned();
-            let Some(row) = found.filter(|_| !self.rust().about.contains_key(&key)) else { return };
-            let text = |name: &str| row[name].as_str().unwrap_or("").to_string();
-            let (id, name, source, summary) = (text("id"), text("name"), text("source"), text("summary"));
-            // Apps whose launcher describes them only ask pacman
-            let packaged = source == "Arch" || source == "AUR / local";
-            if !packaged && !summary.is_empty() {
-                return;
-            }
-            let thread = self.qt_thread();
-            std::thread::spawn(move || {
-                let found = installed::about_installed(&System, &id, &name, &source, howlstore_system::system::current().family).unwrap_or_default();
-                let _ = thread.queue(move |mut catalog| {
-                    catalog.as_mut().rust_mut().about.insert(key, found);
-                    catalog.bump();
-                });
-            });
+            self.look_up_installed(key);
+        } else {
+            self.load_ratings(key);
+        }
+    }
+
+    /// Looks up the description of an installed app the catalogue does not list ("installed:<id>"), once per app.
+    fn look_up_installed(mut self: Pin<&mut Self>, key: String) {
+        self.as_mut().rust_mut().extras_key = key.clone();
+        self.as_mut().set_extras(QString::from("{}"));
+        let found = self.rust().now.installed.apps.iter().find(|r| Some(r["id"].as_str().unwrap_or("")) == key.strip_prefix("installed:")).cloned();
+        let Some(row) = found.filter(|_| !self.rust().about.contains_key(&key)) else { return };
+        let text = |name: &str| row[name].as_str().unwrap_or("").to_string();
+        let (id, name, source, summary) = (text("id"), text("name"), text("source"), text("summary"));
+        // Apps whose launcher describes them only ask pacman
+        let packaged = source == "Arch" || source == "AUR / local";
+        if !packaged && !summary.is_empty() {
             return;
         }
+        let thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let found = installed::about_installed(&System, &id, &name, &source, howlstore_system::system::current().family).unwrap_or_default();
+            let _ = thread.queue(move |mut catalog| {
+                catalog.as_mut().rust_mut().about.insert(key, found);
+                catalog.bump();
+            });
+        });
+    }
+
+    /// The ratings of a catalogue app and, when it is an installed Flatpak, its permissions.
+    fn load_ratings(mut self: Pin<&mut Self>, key: String) {
         let Some(app) = self.rust().now.app(&key) else { return };
         // Flatpak permissions come from the installed manifest; other sources have no sandbox to describe.
         let flatpak = app.packages.iter().find(|p| p.source == Source::Flatpak && self.rust().now.installed.has(p)).map(|p| p.name.clone());
@@ -650,15 +728,7 @@ impl qobject::Catalog {
         let thread = self.qt_thread();
         std::thread::spawn(move || {
             let found = ratings(&System, &paths::cache(), &app);
-            let permissions = flatpak.map(|id| System.run("flatpak", &["info", "-M", &id])).filter(|out| out.ok()).map(|out| {
-                let rows: Vec<Value> = flatpak_permissions(&out.stdout).iter().map(|p| json!({ "icon": p.icon, "name": p.name, "value": p.value })).collect();
-                let note = if rows.is_empty() {
-                    "This app asks for no special permissions."
-                } else {
-                    "From the installed Flatpak. Permissions may differ in other versions."
-                };
-                json!({ "note": note, "rows": rows })
-            });
+            let permissions = flatpak.map(|id| System.run("flatpak", &["info", "-M", &id])).filter(|out| out.ok()).map(|out| permissions_json(&out.stdout));
             let text = json!({ "key": key, "ratings": ratings_json(&found), "permissions": permissions }).to_string();
             let _ = thread.queue(move |mut catalog| {
                 if catalog.rust().extras_key == key {
@@ -735,16 +805,11 @@ impl qobject::Catalog {
         let this = &self.rust().now;
         let Some(app) = this.app(&key.to_string()) else { return QString::from("This app is not in the catalogue.") };
         let Some(package) = this.installed_package(&app) else { return QString::from(&format!("{} is not installed", app.name)) };
-        let row_launcher = this.installed.rows.iter().find(|(id, _, launcher)| *id == package.name && !launcher.is_empty()).map(|r| PathBuf::from(&r.2));
         let (program, args): (&str, Vec<String>) = if package.source == Source::Flatpak {
             ("flatpak", vec!["run".into(), package.name.clone()])
         } else {
-            let desktop =
-                (!app.desktop_id.is_empty()).then(|| installed::launcher_dirs().into_iter().map(|d| d.join(&app.desktop_id)).find(|p| p.is_file())).flatten();
-            match row_launcher.or(desktop) {
-                Some(path) => ("gio", vec!["launch".into(), path.to_string_lossy().into_owned()]),
-                None => return QString::from(&format!("{} · no launcher found", app.name)),
-            }
+            let Some(path) = this.launcher_file(&app, package) else { return QString::from(&format!("{} · no launcher found", app.name)) };
+            ("gio", vec!["launch".into(), path.to_string_lossy().into_owned()])
         };
         match std::process::Command::new(program).args(&args).spawn() {
             Ok(mut child) => {
@@ -779,31 +844,45 @@ fn installed_key(apps: &[CatalogApp], id: &str, source: &str) -> Option<String> 
     found.map(|a| a.key.clone())
 }
 
+fn is_flatpak_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    (lower.ends_with(".flatpakref") || lower.ends_with(".flatpak")) && std::path::Path::new(path).is_file()
+}
+
+/// `open_request` for a .flatpakref or .flatpak file: its catalogue app, else what the install window shows.
+fn open_flatpak_file(apps: &[CatalogApp], ready: bool, path: &str) -> serde_json::Value {
+    if !ready {
+        return json!({ "wait": true });
+    }
+    // A .flatpak bundle is binary; only a .flatpakref names its app and the sources it trusts
+    let text = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+    let id = howlstore_core::packages::flatpak_ref_id(&text);
+    if let Some(app) = id.and_then(|id| apps.iter().find(|a| a.component_id.eq_ignore_ascii_case(&id))) {
+        return json!({ "key": app.key });
+    }
+    let name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let value = |key| howlstore_core::packages::flatpak_ref_value(&text, key).unwrap_or_default();
+    json!({ "file": path, "name": name, "source": value("Url"), "runtimeSource": value("RuntimeRepo") })
+}
+
+/// The app an appstream link or a desktop file name asks for: "appstream://org.kde.krita.desktop" -> "org.kde.krita".
+fn requested_id(text: &str) -> &str {
+    let wanted = match text.get(..10) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("appstream:") => &text[10..],
+        _ => text,
+    };
+    let wanted = wanted.trim_start_matches('/');
+    wanted.strip_suffix(".desktop").unwrap_or(wanted)
+}
+
 /// See `Catalog::open_request`.
 fn open_request(apps: &[CatalogApp], ready: bool, text: &str) -> serde_json::Value {
     let text = text.trim();
     let path = text.strip_prefix("file://").unwrap_or(text);
-    let lower = path.to_lowercase();
-    if (lower.ends_with(".flatpakref") || lower.ends_with(".flatpak")) && std::path::Path::new(path).is_file() {
-        if !ready {
-            return json!({ "wait": true });
-        }
-        // A .flatpak bundle is binary; only a .flatpakref names its app and the sources it trusts
-        let text = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
-        let id = howlstore_core::packages::flatpak_ref_id(&text);
-        if let Some(app) = id.and_then(|id| apps.iter().find(|a| a.component_id.eq_ignore_ascii_case(&id))) {
-            return json!({ "key": app.key });
-        }
-        let name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let value = |key| howlstore_core::packages::flatpak_ref_value(&text, key).unwrap_or_default();
-        return json!({ "file": path, "name": name, "source": value("Url"), "runtimeSource": value("RuntimeRepo") });
+    if is_flatpak_file(path) {
+        return open_flatpak_file(apps, ready, path);
     }
-    let mut wanted = text;
-    if wanted.len() >= 10 && wanted[..10].eq_ignore_ascii_case("appstream:") {
-        wanted = &wanted[10..];
-    }
-    let wanted = wanted.trim_start_matches('/');
-    let wanted = wanted.strip_suffix(".desktop").unwrap_or(wanted);
+    let wanted = requested_id(text);
     if wanted.is_empty() {
         return json!({});
     }
