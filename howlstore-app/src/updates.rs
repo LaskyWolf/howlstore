@@ -141,7 +141,7 @@ use howlstore_core::system_specs::{self as specs, InstalledApp};
 use howlstore_core::updates::{parse_services_to_restart, UpdateEntry};
 use howlstore_system::activity::find_executable;
 use howlstore_system::catalogue::flatpak_remotes;
-use howlstore_system::update_check::{arch_update_set, check_all, check_app_images, package_markers, read_found, saved_path, InstalledImage, Sources, System};
+use howlstore_system::update_check::{arch_update_set, check_all, check_app_images, package_markers, read_found, saved_path, Found, InstalledImage, Sources, System};
 
 /// How long the tray's list stays good when no package changes: it checks every 6 hours
 const SAVED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 60 * 60);
@@ -245,6 +245,99 @@ fn start_detached(program: &str, args: &[&str]) -> bool {
     }
 }
 
+/// The tray's saved list plus a fresh AppImage check. The saved list lacks the installed Flatpak versions, filled in here.
+fn with_saved(saved: &[UpdateEntry], versions: &HashMap<String, String>, images: &[InstalledImage]) -> Found {
+    let mut found = check_app_images(&System, images);
+    let mut entries = saved.to_vec();
+    for e in entries.iter_mut().filter(|e| e.source == "Flatpak" && e.from.is_empty()) {
+        e.from = versions.get(&e.id).cloned().unwrap_or_default();
+    }
+    entries.append(&mut found.entries);
+    found.entries = entries;
+    found
+}
+
+/// Runs the update check on the calling thread: the updates, the important news and the time of the check ("14:05").
+fn run_check(apps: &[InstalledApp], use_saved: bool) -> (Found, Vec<NewsItem>, String) {
+    let versions: HashMap<String, String> = apps.iter().filter(|a| a.source == "Flatpak").map(|a| (a.id.clone(), a.version.clone())).collect();
+    let images: Vec<InstalledImage> = apps
+        .iter()
+        .filter(|a| a.source == "AppImage" && !a.path.is_empty())
+        .map(|a| InstalledImage { id: a.id.clone(), name: a.name.clone(), path: PathBuf::from(&a.path) })
+        .collect();
+    // The tray's list holds every source but AppImages, without the installed Flatpak versions
+    let saved = if use_saved { read_found(&saved_path(), &package_markers(), SAVED_FOR) } else { None };
+    let (found, news) = std::thread::scope(|scope| {
+        // Arch and CachyOS news, for the System Update confirmation
+        let news = scope.spawn(|| if howlstore_system::system::current().is_arch() { important_news(&System) } else { Vec::new() });
+        let found = match &saved {
+            Some((entries, _)) => with_saved(entries, &versions, &images),
+            None => check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION"), howlstore_system::system::current()),
+        };
+        (found, news.join().unwrap_or_default())
+    });
+    let at = saved.map_or_else(Local::now, |(_, written)| written.into());
+    (found, news, at.format("%H:%M").to_string())
+}
+
+/// The made-up updates of `HOWLSTORE_PREVIEW`: (id, name, from, to, source, url).
+const PREVIEW_ENTRIES: [(&str, &str, &str, &str, &str, &str); 7] = [
+    ("org.kde.krita", "Krita", "5.2.9", "5.3.0", "Flatpak", ""),
+    ("org.gimp.GIMP", "GIMP", "3.0.4", "3.0.6", "Flatpak", ""),
+    ("abc123", "Lotion", "", "v1.7.0", "AppImage", "https://example.invalid/Lotion.AppImage"),
+    ("dolphin", "dolphin", "25.12.0-1", "25.12.1-1", "Arch", ""),
+    ("systemd", "systemd", "262-1", "262.1-1", "Arch", ""),
+    ("linux-cachyos", "linux-cachyos", "7.2.9-2", "7.2.11-1", "Arch", ""),
+    ("paru", "paru", "2.0.4-1", "2.1.0-1", "AUR", ""),
+];
+
+/// The preview's updates for a state: all of them, only the first three apps, or none.
+fn preview_entries(state: &str) -> Vec<UpdateEntry> {
+    let shown = match state {
+        "available" => PREVIEW_ENTRIES.len(),
+        "apps" => 3, // Only apps: the system button stays grey
+        _ => 0,
+    };
+    PREVIEW_ENTRIES[..shown]
+        .iter()
+        .map(|&(id, name, from, to, source, url)| UpdateEntry {
+            id: id.into(),
+            name: name.into(),
+            from: from.into(),
+            to: to.into(),
+            source: source.into(),
+            url: url.into(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Deletes the leftovers chosen for a finished removal; the line that reports it.
+fn delete_leftovers(name: &str, chosen: &[String]) -> String {
+    let home = paths::home();
+    let removed = chosen.iter().filter(|path| delete_leftover(&home, Path::new(path))).count();
+    format!("{name} removed · {removed} leftover item(s) deleted")
+}
+
+/// The services a System Update log asks to restart, each marked when restarting it may end the session.
+fn services_to_restart(log: &str) -> Vec<Value> {
+    parse_services_to_restart(log).into_iter().map(|name| json!({ "name": name, "risky": specs::risky_service(&name) })).collect()
+}
+
+/// What the window does after a job: list services to restart, restart the store, check again, or nothing.
+fn next_step(title: &str, ok: bool, system_done: bool, restart_after_services: bool) -> &'static str {
+    if system_done {
+        return "services";
+    }
+    match title {
+        "Update HowlStore" if ok => "afterUpgrade", // The new version starts instead of the old one
+        "Restart services" if ok && restart_after_services => "afterUpgrade",
+        "Restart services" => "none",
+        _ if title.starts_with("Update") => "recheck",
+        _ => "none",
+    }
+}
+
 impl qobject::Updates {
     fn check(self: Pin<&mut Self>, installed: &QString) {
         self.start_check(installed, false);
@@ -262,52 +355,26 @@ impl qobject::Updates {
         let apps = installed_list(installed);
         let thread = self.qt_thread();
         std::thread::spawn(move || {
-            let versions: HashMap<String, String> = apps.iter().filter(|a| a.source == "Flatpak").map(|a| (a.id.clone(), a.version.clone())).collect();
-            let images: Vec<InstalledImage> = apps
-                .iter()
-                .filter(|a| a.source == "AppImage" && !a.path.is_empty())
-                .map(|a| InstalledImage { id: a.id.clone(), name: a.name.clone(), path: PathBuf::from(&a.path) })
-                .collect();
-            // The tray's list holds every source but AppImages, without the installed Flatpak versions
-            let saved = if use_saved { read_found(&saved_path(), &package_markers(), SAVED_FOR) } else { None };
-            let (found, news) = std::thread::scope(|scope| {
-                // Arch and CachyOS news, for the System Update confirmation
-                let news = scope.spawn(|| if howlstore_system::system::current().is_arch() { important_news(&System) } else { Vec::new() });
-                let found = match &saved {
-                    Some((entries, _)) => {
-                        let mut found = check_app_images(&System, &images);
-                        let mut entries = entries.clone();
-                        for e in entries.iter_mut().filter(|e| e.source == "Flatpak" && e.from.is_empty()) {
-                            e.from = versions.get(&e.id).cloned().unwrap_or_default();
-                        }
-                        entries.append(&mut found.entries);
-                        found.entries = entries;
-                        found
-                    }
-                    None => check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION"), howlstore_system::system::current()),
-                };
-                (found, news.join().unwrap_or_default())
-            });
-            let at = saved.map_or_else(Local::now, |(_, written)| written.into());
-            let time = at.format("%H:%M").to_string();
+            let (found, news, time) = run_check(&apps, use_saved);
             let _ = thread.queue(move |mut updates| {
-                let entries: Vec<Value> =
-                    found.entries.iter().map(|e| json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
-                let system = found.entries.iter().filter(|e| e.source == "Arch" || e.source == "AUR").count();
-                updates.as_mut().set_count(found.entries.len() as i32);
-                updates.as_mut().set_system_count(system as i32);
-                updates.as_mut().set_problems(QString::from(&found.problems.join("\n")));
-                updates.as_mut().set_checked_at(QString::from(&time));
-                {
-                    let mut rust = updates.as_mut().rust_mut();
-                    rust.found = found.entries;
-                    rust.news = news;
-                }
-                updates.as_mut().set_entries(text(&Value::from(entries)));
+                updates.as_mut().rust_mut().news = news;
+                updates.as_mut().show_found(found.entries, &found.problems.join("\n"), &time);
                 updates.as_mut().set_checked(true);
                 updates.set_loading(false);
             });
         });
+    }
+
+    /// Shows the updates of a finished check: the counts, the rows and the time it ran.
+    fn show_found(mut self: Pin<&mut Self>, found: Vec<UpdateEntry>, problems: &str, time: &str) {
+        let entries: Vec<Value> = found.iter().map(|e| json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
+        let system = found.iter().filter(|e| e.source == "Arch" || e.source == "AUR").count();
+        self.as_mut().set_count(found.len() as i32);
+        self.as_mut().set_system_count(system as i32);
+        self.as_mut().set_problems(QString::from(problems));
+        self.as_mut().set_checked_at(QString::from(time));
+        self.as_mut().rust_mut().found = found;
+        self.set_entries(text(&Value::from(entries)));
     }
 
     fn rows(&self, installed: &QString) -> QString {
@@ -395,39 +462,8 @@ impl qobject::Updates {
 
     fn preview(mut self: Pin<&mut Self>, state: &QString) {
         let state = state.to_string();
-        let entry = |id: &str, name: &str, from: &str, to: &str, source: &str, url: &str| UpdateEntry {
-            id: id.into(),
-            name: name.into(),
-            from: from.into(),
-            to: to.into(),
-            source: source.into(),
-            url: url.into(),
-            ..Default::default()
-        };
-        let mut found = Vec::new();
-        if state == "available" || state == "apps" {
-            found = vec![
-                entry("org.kde.krita", "Krita", "5.2.9", "5.3.0", "Flatpak", ""),
-                entry("org.gimp.GIMP", "GIMP", "3.0.4", "3.0.6", "Flatpak", ""),
-                entry("abc123", "Lotion", "", "v1.7.0", "AppImage", "https://example.invalid/Lotion.AppImage"),
-                entry("dolphin", "dolphin", "25.12.0-1", "25.12.1-1", "Arch", ""),
-                entry("systemd", "systemd", "262-1", "262.1-1", "Arch", ""),
-                entry("linux-cachyos", "linux-cachyos", "7.2.9-2", "7.2.11-1", "Arch", ""),
-                entry("paru", "paru", "2.0.4-1", "2.1.0-1", "AUR", ""),
-            ];
-            if state == "apps" {
-                found.truncate(3); // Only apps: the system button stays grey
-            }
-        }
-        let entries: Vec<Value> =
-            found.iter().map(|e| json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
-        let system = found.iter().filter(|e| e.source == "Arch" || e.source == "AUR").count();
-        self.as_mut().set_count(found.len() as i32);
-        self.as_mut().set_system_count(system as i32);
-        self.as_mut().set_problems(QString::from(if state == "failed" { "Flatpak: the remote is not reachable." } else { "" }));
-        self.as_mut().set_checked_at(QString::from("09:41"));
-        self.as_mut().rust_mut().found = found;
-        self.as_mut().set_entries(text(&Value::from(entries)));
+        let problems = if state == "failed" { "Flatpak: the remote is not reachable." } else { "" };
+        self.as_mut().show_found(preview_entries(&state), problems, "09:41");
         self.as_mut().set_checked(state != "checking");
         self.set_loading(state == "checking");
     }
@@ -441,36 +477,16 @@ impl qobject::Updates {
 
     fn job_ended(mut self: Pin<&mut Self>, id: i32, code: i32, title: &QString, log: &QString) -> QString {
         let (title, log) = (title.to_string(), log.to_string());
-        let mut rust = self.as_mut().rust_mut();
-        if !rust.handled.insert(id) {
+        if !self.as_mut().rust_mut().handled.insert(id) {
             return QString::default();
         }
         let ok = code == 0;
-        let mut message = String::new();
-        if let Some((name, chosen)) = rust.leftovers.remove(&id).filter(|_| ok) {
-            let home = paths::home();
-            let removed = chosen.iter().filter(|path| delete_leftover(&home, Path::new(path))).count();
-            message = format!("{name} removed · {removed} leftover item(s) deleted");
-        }
+        let chosen = self.as_mut().rust_mut().leftovers.remove(&id).filter(|_| ok);
+        let message = chosen.map_or_else(String::new, |(name, paths)| delete_leftovers(&name, &paths));
         // The upgrade itself finished, whatever the later steps did
         let system_done = title == "System Update" && log.contains("==> Cache and services");
-        let mut services = Vec::new();
-        let next = if system_done {
-            services = parse_services_to_restart(&log).into_iter().map(|name| json!({ "name": name, "risky": specs::risky_service(&name) })).collect();
-            "services"
-        } else if ok && title == "Update HowlStore" {
-            "afterUpgrade" // The new version starts instead of the old one
-        } else if title == "Restart services" {
-            if ok && rust.restart_after_services {
-                "afterUpgrade"
-            } else {
-                "none"
-            }
-        } else if title.starts_with("Update") {
-            "recheck"
-        } else {
-            "none"
-        };
+        let services: Vec<Value> = if system_done { services_to_restart(&log) } else { Vec::new() };
+        let next = next_step(&title, ok, system_done, self.rust().restart_after_services);
         if title == "Restart services" {
             self.as_mut().set_restart_after_services(false);
         }
@@ -522,5 +538,22 @@ impl qobject::Updates {
 
     fn has_program(&self, name: &QString) -> bool {
         find_executable(&name.to_string()).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_after_a_job() {
+        assert_eq!(next_step("System Update", false, true, false), "services");
+        assert_eq!(next_step("Update HowlStore", true, false, false), "afterUpgrade");
+        assert_eq!(next_step("Update HowlStore", false, false, false), "recheck");
+        assert_eq!(next_step("Restart services", true, false, true), "afterUpgrade");
+        assert_eq!(next_step("Restart services", false, false, true), "none");
+        assert_eq!(next_step("Update Krita", true, false, false), "recheck");
+        assert_eq!(next_step("Remove Krita", true, false, false), "none");
+        assert_eq!((preview_entries("available").len(), preview_entries("apps").len(), preview_entries("failed").len()), (7, 3, 0));
     }
 }
