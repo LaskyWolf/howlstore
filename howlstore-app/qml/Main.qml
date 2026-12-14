@@ -144,6 +144,7 @@ ApplicationWindow {
             store.loadInstalled()
             const job = root.activity.find(a => a.id === id)
             if (code === 0 && job && job.title === "System Update") Qt.callLater(store.checkReboot)
+            if (job && job.title === "System Update") catalog.load()  // Also when a part failed: the others brought new lists
             catalog.jobEnded(id, code)  // Removals delete the leftover files chosen for them once they end well
         }
         function onRebootAsked() { if (dialogs.question("Restart now?", "Save your work first. The computer restarts right away.")) store.reboot() }
@@ -246,7 +247,7 @@ ApplicationWindow {
         const entry = history[historyIndex]
         if (entry.page === 4) {
             if (fresh || detailsPage.appKey !== entry.key || detailsPage.platform !== entry.platform) detailsPage.showApp(entry.key, entry.platform ?? "")
-            detailsPage.backLabel = entry.section === 1 ? "Installed" : "Explore"
+            detailsPage.backLabel = ["Explore", "Installed", "Updates", "News"][entry.section] ?? "Explore"
         }
         navigation.section = entry.section
         pages.currentIndex = entry.page

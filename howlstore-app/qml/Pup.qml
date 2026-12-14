@@ -196,7 +196,10 @@ Item {
                         Rotation { origin.x: 0; origin.y: 2.6; angle: pup.headTurn + pup.tilt - 16 * pup.bark },
                         Translate { y: pup.headDrop - 2 * pup.bark }
                     ]
-                    PupHead { mouth: pup.mouth; earFront: pup.earFrontTurn; earBack: pup.earBackTurn; sleep: pup.pose === "shy"; keyed: pup.keyed }
+                    PupHead { mouth: pup.mouth; earFront: pup.earFrontTurn; earBack: pup.earBackTurn; sleep: pup.pose === "shy"; keyed: pup.keyed
+                        lean: pup.headTurn + pup.tilt - 16 * pup.bark + pup.wiggle + pup.wakeTurn
+                        sway: 0.7 * pup.legSwing + 2.5 * pup.bounce + 14 * pup.bark - 1.5 * pup.tilt + 6 * pup.wiggle
+                    }
                 }
                 BentLeg { at: 30; turn: pup.backTurn + pup.legSwing }
                 Leg { at: 70; turn: pup.frontTurn - pup.legSwing }

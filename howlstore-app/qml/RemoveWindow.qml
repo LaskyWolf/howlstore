@@ -17,6 +17,7 @@ Window {
     property string icon: ""
     property var choices: []
     property var leftovers: []
+    property string note: ""       // What the removal does to the app's file, above the choices
     signal accepted(var options, var paths)
 
     property int jobId: 0
@@ -125,6 +126,13 @@ Window {
                 id: choicesColumn
                 width: parent.width
                 spacing: 6
+                Label {
+                    visible: text !== ""
+                    text: window.note
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
                 Repeater {
                     id: options
                     model: window.choices

@@ -7,7 +7,7 @@ mod store;
 mod system_info;
 mod updates;
 
-use howlstore_core::appimage_import::{import_app_image, replace_app_image};
+use howlstore_core::appimage_import::{describe_imported, import_app_image, remove_app_image, replace_app_image};
 use howlstore_core::updates::UpdateEntry;
 use std::path::Path;
 
@@ -17,6 +17,9 @@ Software store and system updater for CachyOS and Arch.
   LINK                          an appstream: link, a .flatpakref or .flatpak file, or an app name to open
   --import-appimage PATH        copy an AppImage into the app menu and exit (used by the install window); repeatable
   --replaces ID                 with --import-appimage: the id of the imported AppImage this file updates
+  --remove-appimage PATH LAUNCHER
+                                remove an AppImage and its launcher and exit (used by the remove window)
+  --describe-appimages          give AppImages imported by older versions their own name and icon and exit
   --updates                     open on the Updates page
   --check-updates               check for updates without opening a window, print how many there are and show a notification
   --tray                        stay in the system tray and check for updates every 6 hours (started at login)
@@ -42,6 +45,22 @@ fn import(files: &[String], replaces: Option<&str>) -> i32 {
         }
     }
     i32::from(failures > 0)
+}
+
+/// The helper run of an AppImage removal. A file the user keeps elsewhere goes to the trash, not away for good.
+fn remove(path: &str, launcher: &str) -> i32 {
+    let trash = |file: &Path| std::process::Command::new("gio").args(["trash", "--"]).arg(file).status().is_ok_and(|s| s.success());
+    let (data_root, home) = (howlstore_system::paths::data_home(), howlstore_system::paths::home());
+    match remove_app_image(Path::new(path), Path::new(launcher), &data_root, &home, trash) {
+        Ok(()) => {
+            println!("Removed {path}");
+            0
+        }
+        Err(error) => {
+            println!("error: {error}");
+            1
+        }
+    }
 }
 
 /// The `pkexec` of the store's jobs: while the store is unlocked, its root helper runs the step without a password.
@@ -136,6 +155,15 @@ fn main() {
             "--check-updates" => std::process::exit(check_updates()),
             "--tray" => std::process::exit(shell::ffi::run_tray(&this_program())),
             "--updates" => link = "howlstore:updates".to_string(),
+            "--remove-appimage" if i + 2 < args.len() => std::process::exit(remove(&args[i + 1], &args[i + 2])),
+            "--remove-appimage" => {
+                eprintln!("--remove-appimage needs a path and a launcher\n\n{USAGE}");
+                std::process::exit(2);
+            }
+            "--describe-appimages" => {
+                describe_imported(&howlstore_system::paths::data_home());
+                std::process::exit(0);
+            }
             "--import-appimage" | "--replaces" if i + 1 >= args.len() => {
                 eprintln!("{} needs a value\n\n{USAGE}", args[i]);
                 std::process::exit(2);

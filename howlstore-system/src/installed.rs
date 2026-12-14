@@ -2,7 +2,7 @@
 //! when a pacman package owns the launcher.
 
 use crate::update_check::Sources;
-use howlstore_core::appimage_import::imported_app_images;
+use howlstore_core::appimage_import::{imported_app_images, update_source};
 use howlstore_core::catalog::App;
 use howlstore_core::distro::Family;
 use howlstore_core::launchers::{launcher_program, scan_launchers, Launcher};
@@ -183,6 +183,7 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
             continue;
         }
         let appimage = launcher.exec.to_lowercase().contains(".appimage");
+        let path = if appimage { launcher_program(&launcher.exec) } else { String::new() };
         apps.push(App {
             id: launcher.id.clone(),
             name: launcher.name.clone(),
@@ -191,7 +192,8 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
             launcher: launcher.path.clone(),
             icon: icon_or(launcher, "application-x-executable"),
             source: if appimage { "AppImage" } else { "Other" }.into(),
-            path: if appimage { launcher_program(&launcher.exec) } else { String::new() },
+            remote: if appimage { update_source(Path::new(&path)) } else { String::new() },
+            path,
             ..Default::default()
         });
     }

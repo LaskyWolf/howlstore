@@ -48,6 +48,10 @@ fn main() -> ExitCode {
         Ok(m) if m.is_dir() && m.uid() == 0 && m.permissions().mode() & 0o022 == 0 => {}
         _ => return fail(&format!("{RUN_DIR} must be a directory that only root can change")),
     }
+    // The umask above made it 0700; the user must pass through it to reach their socket
+    if let Err(e) = fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o755)) {
+        return fail(&format!("cannot open {RUN_DIR} to its users: {e}"));
+    }
     let keeper = Keeper { helper, uid, store_pid, store_exe, socket: socket_path(uid), lifetime: LIFETIME };
     // The store sends allowances on our stdin while it wants us; closing it ("Lock now", or the store quitting) stops us
     let stop = Arc::new(AtomicBool::new(false));

@@ -517,19 +517,32 @@ pub fn catalogue_files(home: &Path, extra: &[PathBuf]) -> Vec<CatalogueFile> {
         }
     }
     let arch = std::env::consts::ARCH;
+    for remote in flatpak_lists(home) {
+        let active = remote.join(arch).join("active");
+        // The uncompressed file when both exist: no need to unpack it
+        if let Some(path) = ["appstream.xml", "appstream.xml.gz"].iter().map(|n| active.join(n)).find(|p| p.exists()) {
+            found.push(CatalogueFile { path, icons: IconLayout::Direct(active.join("icons")) });
+        }
+    }
+    found
+}
+
+/// The folders of the Flatpak remotes' app lists: the system installation's, then the user's.
+fn flatpak_lists(home: &Path) -> Vec<PathBuf> {
+    let mut lists = Vec::new();
     for installation in [PathBuf::from("/var/lib/flatpak"), home.join(".local/share/flatpak")] {
         let Ok(remotes) = fs::read_dir(installation.join("appstream")) else { continue };
         let mut remotes: Vec<PathBuf> = remotes.flatten().map(|e| e.path()).collect();
         remotes.sort();
-        for remote in remotes {
-            let active = remote.join(arch).join("active");
-            // The uncompressed file when both exist: no need to unpack it
-            if let Some(path) = ["appstream.xml", "appstream.xml.gz"].iter().map(|n| active.join(n)).find(|p| p.exists()) {
-                found.push(CatalogueFile { path, icons: IconLayout::Direct(active.join("icons")) });
-            }
-        }
+        lists.extend(remotes);
     }
-    found
+    lists
+}
+
+/// When Flatpak last checked one of its app lists online, also when nothing was new. None when it never did.
+pub fn flatpak_lists_checked(home: &Path) -> Option<std::time::SystemTime> {
+    let stamp = |remote: &PathBuf| fs::metadata(remote.join(std::env::consts::ARCH).join(".timestamp")).and_then(|m| m.modified()).ok();
+    flatpak_lists(home).iter().filter_map(stamp).max()
 }
 
 fn is_catalogue(path: &Path) -> bool {

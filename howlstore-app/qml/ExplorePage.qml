@@ -522,6 +522,7 @@ Item {
                 Layout.fillWidth: true
                 TextField {
                     id: search
+                    background: FieldBack { joined: completer.visible }
                     placeholderText: "Search apps and packages"
                     Accessible.name: "Search apps and packages"
                     Layout.fillWidth: true
@@ -554,16 +555,34 @@ Item {
                     // Suggested app names, most popular first; the rows line up with the typed text
                     Popup {
                         id: completer
+                        property real grow: 0  // The field's bottom edge opens into the suggestions
                         y: search.height
                         width: search.width
-                        padding: 1
+                        height: (suggestions.contentHeight + 12) * grow
+                        padding: 6
                         focus: false
                         closePolicy: Popup.CloseOnPressOutsideParent | Popup.CloseOnEscape
+                        enter: Transition { NumberAnimation { target: completer; property: "grow"; from: 0; to: 1; duration: explore.ms(200); easing.type: Easing.OutCubic } }
+                        exit: Transition { NumberAnimation { target: completer; property: "grow"; to: 0; duration: explore.ms(130); easing.type: Easing.OutCubic } }
+                        background: Item {
+                            Rectangle { anchors.fill: parent; bottomLeftRadius: 8; bottomRightRadius: 8; color: search.palette.base }
+                            Rectangle {  // One outline around the field and the suggestions
+                                y: -search.height
+                                width: parent.width
+                                height: parent.height + search.height
+                                radius: 8
+                                color: "transparent"
+                                border.width: 2
+                                border.color: search.palette.highlight
+                            }
+                        }
                         property var names: []
                         function update() {
-                            names = search.text.trim() === "" ? [] : JSON.parse(explore.catalog.suggest(search.text))
-                            suggestions.currentIndex = -1
-                            if (names.length > 0 && search.activeFocus) open(); else close()
+                            const found = search.text.trim() === "" ? [] : JSON.parse(explore.catalog.suggest(search.text))
+                            if (found.length === 0 || !search.activeFocus) { suggestions.currentIndex = -1; close(); return }  // Keeps its rows while it closes
+                            names = found
+                            suggestions.currentIndex = -1  // After the new rows, which select the first: Return searches for the typed text
+                            open()
                         }
                         function choose(index) {
                             search.text = names[index]
@@ -575,12 +594,12 @@ Item {
                             implicitHeight: contentHeight
                             clip: true
                             model: completer.names
-                            delegate: ItemDelegate {
+                            delegate: PopupRow {
                                 required property string modelData
                                 required property int index
                                 width: suggestions.width
                                 text: modelData
-                                leftPadding: 33
+                                indent: 29  // Under the typed text
                                 highlighted: ListView.isCurrentItem
                                 onClicked: completer.choose(index)
                             }
@@ -600,14 +619,24 @@ Item {
                 Button {
                     Layout.preferredWidth: 38
                     Layout.preferredHeight: 38
-                    Accessible.name: "Refresh the catalogue"
+                    Accessible.name: explore.catalog.loading ? "Refreshing the catalogue" : "Refresh the catalogue"
                     ToolTip.visible: hovered
                     ToolTip.delay: 700
-                    ToolTip.text: "Refresh the catalogue"
+                    ToolTip.text: Accessible.name
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    onClicked: explore.catalog.refresh()
-                    contentItem: Item { Lucide { anchors.centerIn: parent; width: 20; height: 20; name: "refresh"; color: palette.buttonText } }
+                    onClicked: explore.catalog.refresh()  // Does nothing while the catalogue loads
+                    contentItem: Item {
+                        Lucide { visible: !explore.catalog.loading; anchors.centerIn: parent; width: 20; height: 20; name: "refresh"; color: palette.buttonText }
+                        Spinner { visible: explore.catalog.loading; anchors.centerIn: parent; width: 20; height: 20 }
+                    }
                 }
+            }
+            Label {
+                visible: text !== ""
+                text: explore.catalog.refreshProblem
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
             }
 
             // Source, sort and the nine categories; slides open and closed
@@ -628,7 +657,7 @@ Item {
                         spacing: 6
                         Layout.fillWidth: true
                         Label { text: "Source" }
-                        ComboBox {
+                        StoreComboBox {
                             id: sourceBox
                             model: SystemInfo.arch ? ["All sources", "Repositories", "Flatpak", "AUR"] : ["All sources", "Repositories", "Flatpak"]
                             Accessible.name: "Software source"
@@ -636,7 +665,7 @@ Item {
                         }
                         Item { Layout.preferredWidth: 16 }
                         Label { text: "Sort" }
-                        ComboBox {
+                        StoreComboBox {
                             id: sortBox
                             model: ["Recommended", "Name A–Z", "Name Z–A"]
                             Accessible.name: "App sort order"

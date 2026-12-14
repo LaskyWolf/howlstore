@@ -8,6 +8,8 @@
 #   install-files [--needed] MAIN... [--deps DEP...]
 #                                           built package files; DEPs first, marked as dependencies
 #   install-self FILE                       a howlstore package file; it replaces the woofstore package if installed
+#   update NAME...                          repository packages without the rest of the system; the store picks the names so
+#                                           everything built for their new versions comes along (update_together)
 #   upgrade                                 the System Update: upgrade, clean the cache, list services to restart
 #   restart UNIT...                         system services
 #   flatpak-files FILE...                   .flatpakref and .flatpak files, for every user
@@ -73,6 +75,11 @@ install-self)
     [ "$(bsdtar -xOf "$file" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p')" = howlstore ] || die "not a howlstore package: $1"
     # --ask 4 answers yes to "remove the conflicting woofstore?", so the swap is one transaction
     pacman -U --noconfirm --ask 4 -- "$file"
+    ;;
+update)
+    [ $# -ge 1 ] || die "expected package names"
+    for name; do name_ok "$name" || die "not a package name: $name"; done
+    exec pacman -Sy --noconfirm --needed -- "$@"
     ;;
 upgrade)
     [ $# -eq 0 ] || die "upgrade takes no arguments"

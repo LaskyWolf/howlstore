@@ -53,10 +53,10 @@ AbstractButton {
     contentItem: RowLayout {
         spacing: 4
         Item {  // The pup's head with the key on its collar
-            Layout.preferredWidth: 32
-            Layout.preferredHeight: 42
+            Layout.preferredWidth: 30
+            Layout.preferredHeight: 46
             Layout.alignment: Qt.AlignCenter
-            PupHead { x: 9; y: 29; scale: 0.82; keyed: true; transformOrigin: Item.TopLeft }
+            PupHead { x: 8; y: 27; scale: 0.7; keyed: chip.visible; transformOrigin: Item.TopLeft }
         }
         ColumnLayout {
             visible: !chip.compact

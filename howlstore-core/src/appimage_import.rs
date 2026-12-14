@@ -1,6 +1,8 @@
 //! AppImages the user imports: a private executable copy named after its SHA-256 and a menu launcher for it, both
-//! under the user's data folder.
+//! under the user's data folder, with the name and icon the AppImage has inside.
 
+use crate::appimage::{parse_update_info, update_info_text};
+use crate::appimage_contents::{clean, entry_value, read_contents, Contents};
 use crate::catalog::App;
 use crate::launchers::{complete_base_name, desktop_quote};
 use regex::Regex;
@@ -64,8 +66,7 @@ pub fn import_app_image(file: &Path, data_root: &Path) -> Result<PathBuf, String
         return Err("This file is not a type 1 or type 2 AppImage. Select an AppImage from its publisher.".into());
     }
     let id = hex(&digest_file(file).ok_or("Could not read the whole AppImage.")?);
-    static CONTROL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x1f\x7f]").unwrap());
-    let title = CONTROL.replace_all(&complete_base_name(&file.to_string_lossy()), " ").replace('\\', "_");
+    let title = clean(&complete_base_name(&file.to_string_lossy()), 200);
     let (folder, desktop_dir) = (app_dir(data_root), data_root.join("applications"));
     if data_root.to_string_lossy().contains(['\n', '\r']) {
         return Err("The application data path contains unsupported characters.".into());
@@ -100,15 +101,95 @@ pub fn import_app_image(file: &Path, data_root: &Path) -> Result<PathBuf, String
         let _ = fs::remove_file(&dest);
         return Err("Cannot make the imported AppImage executable.".into());
     }
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName={title}\nExec={}\nIcon=application-x-executable\nTerminal=false\nCategories=Utility;\nX-HowlStore-AppImage={id}\n",
-        desktop_quote(&dest.to_string_lossy())
-    );
-    if save(&launcher, |desktop| desktop.write_all(entry.as_bytes()).map_err(message)).is_err() {
+    if describe(&dest, &title, &id, data_root).is_err() {
         let _ = fs::remove_file(&dest);
+        remove_icons(data_root, &id);
         return Err("Cannot save the launcher. The imported copy was removed.".into());
     }
     Ok(dest)
+}
+
+/// The launcher of an AppImage whose contents say nothing. Older versions of the store wrote only this, without DESCRIBED.
+fn plain_entry(title: &str, dest: &Path, id: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName={title}\nExec={}\nIcon=application-x-executable\nTerminal=false\nCategories=Utility;\nX-HowlStore-AppImage={id}\n",
+        desktop_quote(&dest.to_string_lossy())
+    )
+}
+
+/// Marks a launcher written after its AppImage was read, so it is read once.
+const DESCRIBED: &str = "X-HowlStore-Described=true\n";
+
+fn remove_icons(data_root: &Path, id: &str) {
+    for kind in ["png", "svg"] {
+        let _ = fs::remove_file(app_dir(data_root).join(format!("{id}.{kind}")));
+    }
+}
+
+/// Writes the launcher of an imported AppImage, and its icon next to it, from what it says about itself. `title` is its
+/// name when it says nothing.
+fn describe(dest: &Path, title: &str, id: &str, data_root: &Path) -> Result<(), String> {
+    let entry = match read_contents(dest) {
+        None => plain_entry(title, dest, id),
+        Some(Contents { name, comment, categories, version, window_class, icon, .. }) => {
+            let icon = icon.and_then(|(bytes, kind)| {
+                let path = app_dir(data_root).join(format!("{id}.{kind}"));
+                save(&path, |file| file.write_all(&bytes).map_err(message)).ok().map(|()| path.to_string_lossy().into_owned())
+            });
+            let mut entry = plain_entry(&name, dest, id);
+            if let Some(icon) = icon {
+                entry = entry.replacen("Icon=application-x-executable", &format!("Icon={}", icon.replace('\\', r"\\")), 1);
+            }
+            if !categories.is_empty() {
+                entry = entry.replacen("Categories=Utility;", &format!("Categories={categories}"), 1);
+            }
+            for (key, value) in [("Comment", comment), ("StartupWMClass", window_class), ("X-AppImage-Version", version)] {
+                if !value.is_empty() {
+                    entry += &format!("{key}={value}\n");
+                }
+            }
+            entry
+        }
+    };
+    save(&launcher_path(data_root, id), |desktop| desktop.write_all((entry + DESCRIBED).as_bytes()).map_err(message))
+}
+
+/// Imported AppImages whose launcher is still the one an older version of the store wrote. A launcher the user changed
+/// is not among them.
+fn undescribed(data_root: &Path) -> Vec<App> {
+    let mut apps = imported_app_images(data_root);
+    apps.retain(|app| fs::read_to_string(&app.launcher).is_ok_and(|text| text == plain_entry(&app.name, Path::new(&app.path), &app.id)));
+    apps
+}
+
+pub fn has_undescribed(data_root: &Path) -> bool {
+    !undescribed(data_root).is_empty()
+}
+
+/// Gives AppImages imported by older versions of the store their own name and icon.
+pub fn describe_imported(data_root: &Path) {
+    for app in undescribed(data_root) {
+        let _ = describe(Path::new(&app.path), &app.name, &app.id, data_root);
+    }
+}
+
+/// Removes an AppImage and its launcher, which is only deleted inside `home`. An imported copy is deleted with its icon;
+/// a file the user keeps elsewhere goes to the trash through `trash`.
+pub fn remove_app_image(path: &Path, launcher: &Path, data_root: &Path, home: &Path, trash: impl Fn(&Path) -> bool) -> Result<(), String> {
+    let plain = |p: &Path| p.is_absolute() && !p.components().any(|part| part == std::path::Component::ParentDir);
+    let is_desktop = launcher.extension().is_some_and(|e| e == "desktop");
+    let imported = plain(path) && path.parent() == Some(app_dir(data_root).as_path());
+    let removed = if imported { fs::remove_file(path).is_ok() } else { plain(path) && trash(path) };
+    if !removed {
+        return Err(format!("The file could not be deleted: {}", path.display()));
+    }
+    if imported {
+        remove_icons(data_root, &complete_base_name(&path.to_string_lossy()));
+    }
+    if plain(launcher) && is_desktop && launcher.starts_with(home) {
+        let _ = fs::remove_file(launcher);
+    }
+    Ok(())
 }
 
 /// Imports a newer file of an imported AppImage and removes the old copy and its launcher; the old one stays when the
@@ -121,10 +202,17 @@ pub fn replace_app_image(file: &Path, old_id: &str, data_root: &Path) -> Result<
     let dest = import_app_image(file, data_root)?;
     let _ = fs::remove_file(app_dir(data_root).join(format!("{old_id}.AppImage")));
     let _ = fs::remove_file(launcher_path(data_root, old_id));
+    remove_icons(data_root, old_id);
     Ok(dest)
 }
 
-/// Every imported AppImage, sorted by file name; the name comes from its launcher.
+/// What the Installed list says when an AppImage cannot be updated here; empty when its publisher names a place to look.
+pub fn update_source(path: &Path) -> String {
+    let known = update_info_text(path).and_then(|text| parse_update_info(&text)).is_some();
+    if known { String::new() } else { "No update source".into() }
+}
+
+/// Every imported AppImage, sorted by file name; what it is comes from its launcher.
 pub fn imported_app_images(data_root: &Path) -> Vec<App> {
     let folder = app_dir(data_root);
     let Ok(entries) = fs::read_dir(&folder) else { return Vec::new() };
@@ -141,22 +229,18 @@ pub fn imported_app_images(data_root: &Path) -> Vec<App> {
         .map(|file| {
             let id = complete_base_name(&file);
             let launcher = launcher_path(data_root, &id);
-            let mut name = id.clone();
-            if let Ok(text) = fs::read(&launcher) {
-                for line in text.split(|&b| b == b'\n') {
-                    if let Some(value) = line.strip_prefix(b"Name=") {
-                        name = String::from_utf8_lossy(value).into_owned();
-                    }
-                }
-            }
+            let text = String::from_utf8_lossy(&fs::read(&launcher).unwrap_or_default()).into_owned();
+            let value = |key: &str, fallback: &str| Some(entry_value(&text, key)).filter(|v| !v.is_empty()).unwrap_or_else(|| fallback.into());
             App {
                 path: folder.join(&file).to_string_lossy().into_owned(),
-                name,
+                name: value("Name", &id),
+                version: value("X-AppImage-Version", ""),
                 source: "AppImage".into(),
+                remote: update_source(&folder.join(&file)),
                 launcher: launcher.to_string_lossy().into_owned(),
                 scope: "user".into(),
-                summary: "Imported portable app".into(),
-                icon: "application-x-executable".into(),
+                summary: value("Comment", "Imported portable app"),
+                icon: value("Icon", "application-x-executable").replace(r"\\", "\\"),
                 id,
                 ..Default::default()
             }
@@ -197,6 +281,63 @@ mod tests {
         assert!(import_app_image(&invalid, &temp.path().join("invalid-data")).is_err());
         assert!(!temp.path().join("invalid-data").exists());
         assert!(import_app_image(&temp.path().join("missing"), &root).unwrap_err().contains("No such file"));
+    }
+
+    #[test]
+    fn the_name_and_icon_come_from_inside() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, root) = (temp.path(), temp.path().join("data"));
+        let source = home.join("linux-x64.AppImage");
+        crate::appimage_contents::tests::write_app_image(&source, "Tuxchii");
+        let imported = import_app_image(&source, &root).unwrap();
+        let check = || {
+            let app = imported_app_images(&root).remove(0);
+            assert_eq!((app.name.as_str(), app.summary.as_str(), app.version.as_str()), ("Tuxchii", "Plays_nthings", "6.5"));
+            assert_eq!((app.remote.as_str(), app.icon.as_str()), ("No update source", &*imported.with_extension("png").to_string_lossy()));
+            assert!(Path::new(&app.icon).is_file());
+            let text = fs::read_to_string(&app.launcher).unwrap();
+            assert!(text.contains("\nCategories=Game;\n") && text.contains("\nStartupWMClass=org.x.lichii\n") && text.ends_with(DESCRIBED));
+            app
+        };
+        let app = check();
+        // A launcher from an older version is described once; one the user changed is left alone
+        let old = plain_entry("linux-x64", &imported, &app.id);
+        fs::write(&app.launcher, &old).unwrap();
+        assert!(has_undescribed(&root));
+        describe_imported(&root);
+        assert!(!has_undescribed(&root));
+        check();
+        let changed = old.replace("Terminal=false", "Terminal=true");
+        fs::write(&app.launcher, &changed).unwrap();
+        describe_imported(&root);
+        assert_eq!(fs::read_to_string(&app.launcher).unwrap(), changed);
+        // Replacing and removing take the icon along
+        let newer = home.join("new.AppImage");
+        crate::appimage_contents::tests::write_app_image(&newer, "Tuxchii 2");
+        let second = replace_app_image(&newer, &app.id, &root).unwrap();
+        assert!(!Path::new(&app.icon).exists() && second.with_extension("png").is_file());
+        let app = imported_app_images(&root).remove(0);
+        remove_app_image(&second, Path::new(&app.launcher), &root, home, |_| panic!("an imported copy is deleted")).unwrap();
+        assert!(!second.exists() && !Path::new(&app.icon).exists() && !Path::new(&app.launcher).exists());
+    }
+
+    #[test]
+    fn removal_stays_within_its_places() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, root) = (temp.path().join("home"), temp.path().join("home/data"));
+        fs::create_dir_all(app_dir(&root)).unwrap();
+        let (kept, outside) = (home.join("Own.AppImage"), temp.path().join("other.desktop"));
+        fs::write(&kept, "x").unwrap();
+        fs::write(&outside, "x").unwrap();
+        // A file kept elsewhere is only ever trashed; a launcher outside home stays
+        remove_app_image(&kept, &outside, &root, &home, |_| true).unwrap();
+        assert!(kept.exists() && outside.exists());
+        assert!(remove_app_image(&kept, &outside, &root, &home, |_| false).is_err());
+        // Paths that climb out are refused before anything is touched
+        let climbing = app_dir(&root).join("../../../Own.AppImage");
+        assert!(remove_app_image(&climbing, &outside, &root, &home, |_| true).is_err());
+        remove_app_image(&kept, &home.join("../other.desktop"), &root, &home, |_| true).unwrap();
+        assert!(kept.exists() && outside.exists());
     }
 
     #[test]

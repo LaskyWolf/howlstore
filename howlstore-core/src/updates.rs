@@ -18,6 +18,54 @@ pub struct UpdateEntry {
     pub sha1: String,
 }
 
+/// `pacman -Qi` output: each package and the installed packages that need it ("Required By").
+pub fn parse_required_by(text: &str) -> HashMap<String, Vec<String>> {
+    let mut found = HashMap::new();
+    let mut name = "";
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        match key.trim() {
+            "Name" => name = value.trim(),
+            "Required By" if !name.is_empty() => {
+                let users = value.split_whitespace().filter(|u| *u != "None").map(str::to_string).collect();
+                found.insert(name.to_string(), users);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The repository packages to update together with `target`, `target` first. Arch only supports upgrading everything at
+/// once: a package built for the new version of a library breaks while the old one stays, and the other way round. So
+/// whatever the update upgrades brings along the waiting updates of the packages that need it, which were rebuilt for its
+/// new version, until nothing more joins. Packages without a waiting update stay: they work with the new versions, as
+/// after a full upgrade. `pending`: packages with an update waiting. `required_by`: from `parse_required_by`.
+/// `transaction`: the packages pacman installs or upgrades for a set of targets.
+pub fn update_together(
+    target: &str,
+    pending: &HashSet<String>,
+    required_by: &HashMap<String, Vec<String>>,
+    transaction: impl Fn(&[String]) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    let mut together = vec![target.to_string()];
+    loop {
+        let upgraded = transaction(&together)?;
+        let before = together.len();
+        for package in upgraded.iter().filter(|p| pending.contains(*p)).chain(together.clone().iter()) {
+            for user in required_by.get(package).into_iter().flatten().chain([package]) {
+                if pending.contains(user) && !together.contains(user) {
+                    together.push(user.clone());
+                }
+            }
+        }
+        if together.len() == before {
+            together[1..].sort();
+            return Ok(together);
+        }
+    }
+}
+
 /// `checkupdates` and `paru -Qua` lines: "name old -> new".
 pub fn parse_arch_updates(text: &str, source: &str) -> Vec<UpdateEntry> {
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\S+)\s+(\S+)\s+->\s+(\S+)$").unwrap());
@@ -456,4 +504,30 @@ mod tests {
         let (code, _, calls) = stubs.run(&only_self, &[], &[]);
         assert!(code == 1 && !calls.contains("pacman -U"));
     }
+
+    #[test]
+    fn updates_that_go_together() {
+        let qi = "Name            : icu\nVersion         : 78-1\nRequired By     : qt6-base  harfbuzz-icu  libxml2\n\nName            : krita\nRequired By     : None\n";
+        let required_by = parse_required_by(qi);
+        assert_eq!(required_by["icu"], ["qt6-base", "harfbuzz-icu", "libxml2"]);
+        assert!(required_by["krita"].is_empty());
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
+        let mut required_by = required_by;
+        required_by.insert("qt6-base".into(), vec!["krita".into(), "dolphin".into()]);
+        // Krita needs the new qt6-base, which needs the new icu: pacman upgrades both along
+        let transaction = |targets: &[String]| -> Result<Vec<String>, String> {
+            let mut all: Vec<String> = targets.to_vec();
+            if targets.iter().any(|t| t == "krita") {
+                all.extend(["qt6-base".to_string(), "icu".to_string()]);
+            }
+            Ok(all)
+        };
+        // libxml2 has no update waiting, so it stays; dolphin and harfbuzz-icu were rebuilt and come along
+        let pending = set(&["krita", "qt6-base", "icu", "dolphin", "harfbuzz-icu", "firefox"]);
+        assert_eq!(update_together("krita", &pending, &required_by, transaction).unwrap(), ["krita", "dolphin", "harfbuzz-icu", "icu", "qt6-base"]);
+        // Nothing needs firefox and it needs nothing new: alone
+        assert_eq!(update_together("firefox", &pending, &required_by, transaction).unwrap(), ["firefox"]);
+        assert!(update_together("krita", &pending, &required_by, |_| Err("target not found".into())).is_err());
+    }
+
 }

@@ -86,9 +86,6 @@ pub mod qobject {
         #[qinvokable]
         fn job_ended(self: Pin<&mut Updates>, id: i32, code: i32, title: &QString, log: &QString) -> QString;
 
-        /// Deletes an AppImage (a file elsewhere goes to the trash) and its launcher. Empty, or why it failed.
-        #[qinvokable]
-        fn remove_app_image(self: &Updates, app: &QString) -> QString;
 
         /// Starts an installed app. Empty, or why it could not.
         #[qinvokable]
@@ -114,8 +111,17 @@ pub mod qobject {
         #[qinvokable]
         fn has_program(self: &Updates, name: &QString) -> bool;
 
+        /// Works out in the background which repository packages update together with `id`; `arch_update_planned`
+        /// gives the answer.
+        #[qinvokable]
+        fn plan_arch_update(self: Pin<&mut Updates>, id: &QString);
+
         #[qsignal]
         fn orphans_found(self: Pin<&mut Updates>);
+
+        /// JSON {"packages": [target first, then what comes along], "job"} or {"error"}.
+        #[qsignal]
+        fn arch_update_planned(self: Pin<&mut Updates>, id: QString, plan: QString);
     }
 
     impl cxx_qt::Threading for Updates {}
@@ -125,6 +131,7 @@ use chrono::{Local, NaiveDate};
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use howlstore_core::appimage_contents::read_contents;
 use howlstore_core::catalog::{Package, Source};
 use howlstore_core::install_specs::install_job;
 use howlstore_core::jobs::runs_replaced_files;
@@ -134,7 +141,7 @@ use howlstore_core::system_specs::{self as specs, InstalledApp};
 use howlstore_core::updates::{parse_services_to_restart, UpdateEntry};
 use howlstore_system::activity::find_executable;
 use howlstore_system::catalogue::flatpak_remotes;
-use howlstore_system::update_check::{check_all, check_app_images, package_markers, read_found, saved_path, InstalledImage, Sources, System};
+use howlstore_system::update_check::{arch_update_set, check_all, check_app_images, package_markers, read_found, saved_path, InstalledImage, Sources, System};
 
 /// How long the tray's list stays good when no package changes: it checks every 6 hours
 const SAVED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 60 * 60);
@@ -304,7 +311,7 @@ impl qobject::Updates {
     }
 
     fn rows(&self, installed: &QString) -> QString {
-        text(&Value::from(specs::update_rows(&self.rust().found, &installed_list(installed))))
+        text(&Value::from(specs::update_rows(&self.rust().found, &installed_list(installed), howlstore_system::system::current().family)))
     }
 
     fn system_update_text(&self, last_update: &QString) -> QString {
@@ -327,18 +334,38 @@ impl qobject::Updates {
             .map_or_else(QString::default, |job| text(&job))
     }
 
+    fn plan_arch_update(self: Pin<&mut Self>, id: &QString) {
+        let (id, thread) = (id.to_string(), self.qt_thread());
+        std::thread::spawn(move || {
+            let plan = match arch_update_set(&System, &id) {
+                Ok(packages) => json!({ "job": specs::arch_update_job(&packages), "packages": packages }),
+                Err(error) => json!({ "error": error }),
+            };
+            let _ = thread.queue(move |updates| updates.arch_update_planned(QString::from(&id), text(&plan)));
+        });
+    }
+
     fn removal_option(&self, app: &QString) -> QString {
         QString::from(specs::removal_option(&installed_app(app)).unwrap_or(""))
     }
 
     fn removal_job(&self, app: &QString, extra: bool) -> QString {
+        let image = installed_app(app);
+        if image.source == "AppImage" {
+            // A file, not a package: a helper run of this program removes it
+            let args = ["--remove-appimage", &image.path, &image.launcher];
+            return text(&json!({ "lane": "appimage", "title": format!("Remove {}", image.name), "program": store_program(), "args": args, "steps": [] }));
+        }
         text(&specs::removal_job(&installed_app(app), extra, howlstore_system::system::current().manager).unwrap_or_else(|error| json!({ "error": error })))
     }
 
     fn leftovers(&self, app: &QString) -> QString {
         let app = installed_app(app);
         let home = paths::home();
-        let mut found = find_leftovers(&home, &[&app.id, &app.name]);
+        // An AppImage's folders are named after what it is inside, read now because its removal deletes the file
+        let inside = if app.source == "AppImage" { read_contents(Path::new(&app.path)).unwrap_or_default().names } else { Vec::new() };
+        let names: Vec<&str> = [&app.id, &app.name].into_iter().chain(&inside).map(String::as_str).collect();
+        let mut found = find_leftovers(&home, &names);
         if app.source == "Flatpak" {
             found.splice(0..0, flatpak_data(&home, &app.id)); // The app's own data folder first
         }
@@ -383,6 +410,7 @@ impl qobject::Updates {
                 entry("org.kde.krita", "Krita", "5.2.9", "5.3.0", "Flatpak", ""),
                 entry("org.gimp.GIMP", "GIMP", "3.0.4", "3.0.6", "Flatpak", ""),
                 entry("abc123", "Lotion", "", "v1.7.0", "AppImage", "https://example.invalid/Lotion.AppImage"),
+                entry("dolphin", "dolphin", "25.12.0-1", "25.12.1-1", "Arch", ""),
                 entry("systemd", "systemd", "262-1", "262.1-1", "Arch", ""),
                 entry("linux-cachyos", "linux-cachyos", "7.2.9-2", "7.2.11-1", "Arch", ""),
                 entry("paru", "paru", "2.0.4-1", "2.1.0-1", "AUR", ""),
@@ -447,27 +475,6 @@ impl qobject::Updates {
             self.as_mut().set_restart_after_services(false);
         }
         text(&json!({ "next": next, "services": services, "systemDone": system_done, "message": message }))
-    }
-
-    fn remove_app_image(&self, app: &QString) -> QString {
-        let app = installed_app(app);
-        let data = paths::data_home().join("HowlStore/appimages");
-        let path = Path::new(&app.path);
-        let ok = if app.path.is_empty() {
-            false
-        } else if path.starts_with(&data) {
-            std::fs::remove_file(path).is_ok()
-        } else {
-            // A file the user keeps elsewhere goes to the trash, not away for good
-            Command::new("gio").args(["trash", "--", &app.path]).status().is_ok_and(|s| s.success())
-        };
-        if !ok {
-            return QString::from(&format!("The file could not be deleted: {}", app.path));
-        }
-        if !app.launcher.is_empty() && Path::new(&app.launcher).starts_with(paths::home()) {
-            let _ = std::fs::remove_file(&app.launcher);
-        }
-        QString::default()
     }
 
     fn open_app(&self, app: &QString) -> QString {

@@ -2,6 +2,7 @@
 //! the queue that orders them, update checks and the scripts the store runs.
 
 pub mod appimage;
+pub mod appimage_contents;
 pub mod appimage_import;
 pub mod aur;
 pub mod catalog;

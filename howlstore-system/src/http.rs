@@ -16,11 +16,14 @@ fn agent(timeout: Duration) -> ureq::Agent {
 /// The body of `url` (at most `first_bytes` of it when that is not 0, and 32 MiB otherwise: feeds and GitHub answers are
 /// far smaller), or the reason it could not be read.
 pub fn get(url: &str, first_bytes: u64) -> Result<Vec<u8>, String> {
-    let response = agent(Duration::from_secs(20))
-        .get(url)
-        .set("Accept", "application/vnd.github+json, application/xml, text/html, */*")
-        .call()
-        .map_err(|e| why_not(&e))?;
+    let request = agent(Duration::from_secs(20)).get(url).set("Accept", "application/vnd.github+json, application/xml, text/html, */*");
+    // Once more after a server failure, from the first address: GitHub's file servers sometimes refuse (618) the signed
+    // link it just redirected to, and a new request gets a new link.
+    let response = match request.clone().call() {
+        Err(ureq::Error::Status(500.., _)) => request.call(),
+        other => other,
+    }
+    .map_err(|e| why_not(&e))?;
     let mut body = Vec::new();
     let reader = response.into_reader();
     let result = if first_bytes > 0 { reader.take(first_bytes).read_to_end(&mut body) } else { reader.take(32 << 20).read_to_end(&mut body) };
@@ -38,7 +41,11 @@ fn why_not(error: &ureq::Error) -> String {
             return rate_limit_message(reset.saturating_sub(now));
         }
     }
-    error.to_string()
+    match error {
+        // Without the address: a signed link is hundreds of characters long
+        ureq::Error::Status(status, _) => format!("the server answered with error {status}"),
+        other => other.to_string(),
+    }
 }
 
 fn rate_limit_message(seconds_left: u64) -> String {

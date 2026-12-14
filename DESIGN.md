@@ -116,7 +116,7 @@ components:
 
 **Creative North Star: "Native KDE software discovery"**
 
-Use Quickpeek’s native KDE visual language with persistent store navigation. Qt Quick Controls in the Plasma style (qqc2-desktop-style) provide the controls; popups are separate windows. Inherit the desktop's font family, colors, icon theme, and control style.
+Use Quickpeek’s native KDE visual language with persistent store navigation. Qt Quick Controls in the Plasma style (qqc2-desktop-style) provide the controls; dialogs are separate windows. Drop-downs (`StoreComboBox`) grow from their button into their list as one shape with one outline, and search suggestions open the same way out of the field's bottom edge (`FieldBack`); rows are `PopupRow`. Inherit the desktop's font family, colors, icon theme, and control style.
 
 **Key Characteristics:**
 
@@ -214,7 +214,7 @@ A separate bottom DetailPanel uses 14 px padding and a 10 px gap. Update all spa
 
 ### Inputs / Fields
 
-Explore and Installed use native framed QLineEdit controls with search icons, clear buttons, accessible names, and 38 px minimum height. Installed's source selector remains a separate QComboBox with a 32 px minimum height; its search row uses zero margins and an 8 px gap. Add AppImage, Add Flatpak, and Refresh remain beside the Installed title. Read-only QPlainTextEdit displays update output and AUR build files. Preserve native focus, disabled states, and readable palette-derived placeholders.
+Explore and Installed use search fields with the `FieldBack` background, search icons, clear buttons, accessible names, and 38 px minimum height. Installed's source selector remains a separate `StoreComboBox` with a 32 px minimum height; its search row uses zero margins and an 8 px gap. Add AppImage, Add Flatpak, and Refresh remain beside the Installed title. Read-only QPlainTextEdit displays update output and AUR build files. Preserve native focus, disabled states, and readable palette-derived placeholders.
 
 ### Explore
 

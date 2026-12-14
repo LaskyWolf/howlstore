@@ -114,6 +114,24 @@ pub fn load_flatpak_offers(sources: &dyn Sources) -> Result<HashMap<String, (Str
         .collect())
 }
 
+/// Downloads the Flatpak remotes' app lists, which [`load`] reads. `checked` tells when Flatpak last checked them online
+/// (see [`appstream::flatpak_lists_checked`]): offline, flatpak prints nothing and exits with 0, but that time stays.
+/// ponytail: one remote that answered counts as success; compare each remote if a dead one must be reported.
+pub fn refresh_flatpak_lists(sources: &dyn Sources, checked: impl Fn() -> Option<SystemTime>) -> Result<(), String> {
+    let before = checked();
+    let out = sources.run("flatpak", &["update", "--appstream", "--noninteractive"]);
+    if out.code == -1 && out.stderr.starts_with("Cannot start") {
+        return Ok(()); // Flatpak is not installed
+    }
+    if !out.ok() {
+        return Err(out.stderr.trim().to_string());
+    }
+    match (before, checked()) {
+        (Some(before), Some(after)) if after <= before => Err("No Flatpak source answered".into()),
+        _ => Ok(()),
+    }
+}
+
 /// The enabled Flatpak remotes: (per-user, system-wide).
 pub fn flatpak_remotes(sources: &dyn Sources) -> Result<(Vec<String>, Vec<String>), String> {
     let out = sources.run("flatpak", &["remotes", "--columns=name,options"]);
@@ -210,6 +228,14 @@ pub struct Catalogue {
     pub stats: MergeStats,
     /// The system's app catalogue is not installed: repo apps show without descriptions or icons.
     pub os_metadata_missing: bool,
+    /// The sources that could not be read, so their apps or versions are missing
+    pub failed: Vec<&'static str>,
+}
+
+/// True when a source that was read the last time failed now: the older catalogue is the better one. A source that
+/// fails every time (Flatpak is not installed) does not count.
+pub fn lost_a_source(old: &[&str], new: &[&str]) -> bool {
+    new.iter().any(|source| !old.contains(source))
 }
 
 /// One entry per described app with every source that provides it, then the repo and AUR packages nothing describes,
@@ -315,14 +341,14 @@ pub fn assemble(parts: &Parts) -> Catalogue {
         });
     }
     let (apps, stats) = merge_catalog(apps, &parts.overrides);
-    Catalogue { apps, stats, os_metadata_missing }
+    Catalogue { apps, stats, os_metadata_missing, failed: Vec::new() }
 }
 
 /// Reads every source side by side and assembles the catalogue. Problems are reported, and the sources that worked
 /// still make a catalogue.
 pub fn load(sources: &dyn Sources, cache_dir: &Path, language: &Language) -> (Catalogue, Vec<String>) {
     let dirs = metadata_dirs();
-    let mut problems = Vec::new();
+    let (mut problems, mut failed) = (Vec::new(), Vec::new());
     let parts = std::thread::scope(|scope| {
         let components = scope.spawn(|| appstream::load_all(&appstream::catalogue_files(&crate::paths::home(), &dirs), language));
         let distro = crate::system::current();
@@ -336,24 +362,32 @@ pub fn load(sources: &dyn Sources, cache_dir: &Path, language: &Language) -> (Ca
                 Default::default()
             }
         });
-        let (components, catalogue_problems) = components.join().unwrap_or_default();
+        let (components, catalogue_problems) = components.join().unwrap_or_else(|_| (Vec::new(), vec!["The reader stopped unexpectedly".into()]));
+        if !catalogue_problems.is_empty() {
+            failed.push("descriptions");
+        }
         problems.extend(catalogue_problems.into_iter().map(|p| format!("Cannot read a catalogue: {p}")));
         let repos = repos.join().unwrap_or_else(|_| Err("The repository list stopped unexpectedly".into())).unwrap_or_else(|e| {
             problems.push(e);
+            failed.push("repositories");
             Vec::new()
         });
         let flatpak_offers = offers.join().unwrap_or_else(|_| Err("The Flatpak list stopped unexpectedly".into())).unwrap_or_else(|e| {
             problems.push(e);
+            failed.push("flatpak");
             HashMap::new()
         });
         let (aur, notice) = aur.join().unwrap_or_default();
+        if distro.is_arch() && aur.is_empty() {
+            failed.push("aur"); // A saved list that could not be refreshed still counts as read
+        }
         if !notice.is_empty() {
             problems.push(notice);
         }
         let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         Parts { components, repos, aur, flatpak_offers, overrides: load_merge_overrides(&dir_refs) }
     });
-    (assemble(&parts), problems)
+    (Catalogue { failed, ..assemble(&parts) }, problems)
 }
 
 #[cfg(test)]
@@ -393,6 +427,32 @@ mod tests {
         assert_eq!(flatpak_remotes(&remotes).unwrap(), (vec!["mine".to_string()], vec!["flathub".to_string()]));
         let no_expac = Fake(HashMap::from([("pacman-conf", ok("core\n"))]));
         assert!(load_repos(&no_expac, &on(Family::Arch, Manager::Pacman)).unwrap_err().contains("need expac"));
+    }
+
+    #[test]
+    fn flatpak_lists_refresh_needs_an_answer() {
+        use std::cell::Cell;
+        let time = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        let refresh = |out: Output, before: Option<SystemTime>, after: Option<SystemTime>| {
+            let asked = Cell::new(false);
+            refresh_flatpak_lists(&Fake(HashMap::from([("flatpak", out)])), || if asked.replace(true) { after } else { before })
+        };
+        assert_eq!(refresh(ok(""), time(1), time(2)), Ok(()));
+        assert!(refresh(ok(""), time(1), time(1)).is_err()); // Offline: flatpak still exits with 0
+        assert_eq!(refresh(ok(""), None, time(1)), Ok(())); // The first download
+        assert_eq!(refresh(ok(""), None, None), Ok(())); // No remotes
+        let failed = |code, stderr: &str| Output { code, stdout: String::new(), stderr: stderr.into() };
+        assert_eq!(refresh(failed(1, "error: no\n"), time(1), time(2)), Err("error: no".into()));
+        assert_eq!(refresh(failed(-1, "Cannot start flatpak: not found"), None, None), Ok(()));
+        assert!(refresh(failed(-1, "The request timed out."), time(1), time(1)).is_err());
+    }
+
+    #[test]
+    fn only_a_newly_failed_source_keeps_the_old_catalogue() {
+        assert!(lost_a_source(&[], &["flatpak"]));
+        assert!(lost_a_source(&["flatpak"], &["flatpak", "repositories"]));
+        assert!(!lost_a_source(&["flatpak"], &["flatpak"])); // Flatpak is not installed
+        assert!(!lost_a_source(&["aur"], &[]));
     }
 
     #[test]

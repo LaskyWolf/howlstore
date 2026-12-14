@@ -5,9 +5,9 @@ use crate::command::{self, Output};
 use crate::http;
 use howlstore_core::appimage::{self, UpdateInfo};
 use howlstore_core::distro::{Distro, Family, Manager};
-use howlstore_core::updates::{parse_arch_updates, parse_flatpak_updates, parse_pkcon, parse_self_update, release_package, UpdateEntry};
+use howlstore_core::updates::{parse_arch_updates, parse_required_by, update_together, parse_flatpak_updates, parse_pkcon, parse_self_update, release_package, UpdateEntry};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,6 +49,45 @@ impl Sources for System {
         }
         http::get(url, first_bytes)
     }
+}
+
+/// The repository packages to update together with `target` (see `update_together`), `target` first. Refreshes
+/// checkupdates' own copy of the package databases first, so the choice is made on the versions about to be installed;
+/// the system's databases stay as they are until the update itself.
+pub fn arch_update_set(sources: &dyn Sources, target: &str) -> Result<Vec<String>, String> {
+    let out = sources.run("checkupdates", &[]);
+    let pending: HashSet<String> = match out.code {
+        0 => parse_arch_updates(&out.stdout, "Arch").into_iter().map(|e| e.id).collect(),
+        2 => HashSet::new(),
+        _ => return Err(format!("Cannot check the repositories: {}", out.stderr.trim())),
+    };
+    if !pending.contains(target) {
+        return Err(format!("{target} has no update waiting any more. Check for updates again."));
+    }
+    let mut names: Vec<&str> = pending.iter().map(String::as_str).collect();
+    names.sort();
+    let required_by = parse_required_by(&sources.run("pacman", &[&["-Qi"], names.as_slice()].concat()).stdout);
+    let db = checkupdates_db();
+    update_together(target, &pending, &required_by, |targets| {
+        let mut args = vec!["-Sp", "--needed", "--dbpath", &db, "--print-format", "%n", "--"];
+        args.extend(targets.iter().map(String::as_str));
+        let out = sources.run("pacman", &args);
+        if out.ok() {
+            Ok(out.stdout.lines().map(str::to_string).collect())
+        } else {
+            Err(format!("pacman cannot plan the update: {}", out.stderr.trim()))
+        }
+    })
+}
+
+/// Where checkupdates keeps its copy of the databases: $CHECKUPDATES_DB, else checkup-db-<uid> in $TMPDIR or /tmp.
+fn checkupdates_db() -> String {
+    use std::os::unix::fs::MetadataExt;
+    std::env::var("CHECKUPDATES_DB").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| {
+        let tmp = std::env::var("TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".into());
+        let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
+        format!("{}/checkup-db-{uid}", tmp.trim_end_matches('/'))
+    })
 }
 
 /// `flatpak_versions`: installed Flatpak app id -> version, shown as "from". `current`: the running store's version.

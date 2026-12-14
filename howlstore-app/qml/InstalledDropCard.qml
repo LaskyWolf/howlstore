@@ -18,17 +18,30 @@ AbstractButton {
     Accessible.name: text
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 
+    // The dragged files as file:// URLs. On Wayland Qt asks the file transfer portal for them; when that fails it hands
+    // over the transfer key instead. KDE apps also list the files as application/x-kde4-urilist, so they are read there.
+    function files(drag) {
+        const urls = drag.urls.map(String)
+        if (urls.length > 0 && urls.every(u => u.startsWith("file://"))) return urls
+        const list = drag.formats.includes("application/x-kde4-urilist") ? drag.getDataAsString("application/x-kde4-urilist") : ""
+        return list.split("\n").map(line => line.trim()).filter(line => line !== "" && !line.startsWith("#"))
+    }
+
     DropArea {
         anchors.fill: parent
         onEntered: drag => {
-            card.dragging = drag.hasUrls && drag.urls.length > 0 && drag.urls.every(u => card.accepts(String(u)))
+            const urls = card.files(drag)
+            card.dragging = urls.length > 0 && urls.every(card.accepts)
             drag.accepted = card.dragging
         }
         onExited: card.dragging = false
         onDropped: drop => {
+            const urls = card.files(drop)
             card.dragging = false
-            card.dropped(drop.urls.map(String))
-            drop.acceptProposedAction()
+            if (urls.length > 0 && urls.every(card.accepts)) {
+                card.dropped(urls)
+                drop.acceptProposedAction()
+            }
         }
     }
 

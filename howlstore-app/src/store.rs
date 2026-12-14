@@ -85,6 +85,7 @@ pub mod qobject {
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use howlstore_core::appimage_import::has_undescribed;
 use howlstore_core::jobs::JobSpec;
 use howlstore_core::queue::Lane;
 use howlstore_system::activity::{lane_name, Activity, Status};
@@ -336,6 +337,10 @@ impl qobject::Store {
         self.as_mut().set_installed_loading(true);
         let thread = self.qt_thread();
         std::thread::spawn(move || {
+            // Reading them in a process of its own: a damaged AppImage cannot take the store down
+            if has_undescribed(&howlstore_system::paths::data_home()) {
+                let _ = std::process::Command::new("/proc/self/exe").arg("--describe-appimages").status();
+            }
             let found = installed::load(&System, howlstore_system::appstream::Language::from_environment().code());
             let apps: Vec<_> = found
                 .apps

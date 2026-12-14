@@ -368,6 +368,9 @@ mod tests {
             vec!["install-files", link],
             vec!["install-files", "/etc/passwd"],
             vec!["upgrade", "--overwrite=*"],
+            vec!["update"],
+            vec!["update", "krita", "--overwrite=*"],
+            vec!["update", "$(id)"],
             vec!["serve", "--anything"],
             vec!["restart", "sshd"],
             vec!["restart", "a.service;id"],
@@ -379,6 +382,7 @@ mod tests {
             assert_eq!(run(&refused), (2, String::new()), "{refused:?}");
         }
         assert_eq!(run(&["install", "krita"]), (0, "pacman -S --noconfirm --needed -- krita\n".into()));
+        assert_eq!(run(&["update", "krita", "qt6-base"]), (0, "pacman -Sy --noconfirm --needed -- krita qt6-base\n".into()));
         // The helper installs its own copy of each file, from a folder only it can open, in the order given
         let copy_of = |path: &str| format!("/0/{}", Path::new(path).file_name().unwrap().to_string_lossy());
         let (code, log) = run(&["install-files", "--needed", package]);

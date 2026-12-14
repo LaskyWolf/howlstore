@@ -32,9 +32,9 @@ fn job(lane: &str, title: &str, program: &str, args: Vec<String>, steps: Vec<Str
 }
 
 /// Rows of the Updates page. Apps: Flatpaks, AppImages, the store, and Arch packages that have a menu entry; everything
-/// else is a system package. `action`: "update" (a button of its own), "system" (only System Update updates it, the
-/// button is shown disabled) or "none".
-pub fn update_rows(entries: &[UpdateEntry], installed: &[InstalledApp]) -> Vec<Value> {
+/// else is a system package. `action`: "update" (a button of its own; an Arch package may bring others along, see
+/// `update_together`), "system" (only System Update updates it, the button is shown disabled) or "none".
+pub fn update_rows(entries: &[UpdateEntry], installed: &[InstalledApp], family: Family) -> Vec<Value> {
     let known = |id: &str| installed.iter().find(|a| a.id == id && (a.source == "Arch" || a.source == "AUR / local"));
     let mut rows: Vec<Value> = entries
         .iter()
@@ -56,7 +56,7 @@ pub fn update_rows(entries: &[UpdateEntry], installed: &[InstalledApp]) -> Vec<V
                 "name": package.map_or(entry.name.as_str(), |p| p.name.as_str()),
                 "icon": icon,
                 "version": if entry.from.is_empty() { format!("Version {}", entry.to) } else { format!("{from}&nbsp;&nbsp;→&nbsp;&nbsp;{to}") },
-                "action": if own { "update" } else if package.is_some() { "system" } else { "none" },
+                "action": if own || (entry.source == "Arch" && family == Family::Arch) { "update" } else if package.is_some() { "system" } else { "none" },
             })
         })
         .collect();
@@ -140,6 +140,16 @@ pub fn system_update_job(entries: &[UpdateEntry], exe: &str, distro: &Distro) ->
         self_url: entries.iter().find(|e| e.source == "HowlStore").map(|e| e.url.clone()),
     };
     script_job("exclusive", "System Update", &plan, exe, &images)
+}
+
+/// The update of repository packages without the rest of the system: the target first, then what comes along with it.
+pub fn arch_update_job(names: &[String]) -> Value {
+    let title = match names.len() {
+        1 => format!("Update {}", names[0]),
+        n => format!("Update {} and {} more", names[0], n - 1),
+    };
+    let args = crate::jobs::root_args(&std::iter::once("update").chain(names.iter().map(String::as_str)).collect::<Vec<_>>());
+    job("pacman", &title, "pkexec", args, Vec::new())
 }
 
 /// The update of one app: a Flatpak, an AppImage or the store itself. `None` for packages, which only System Update updates.
@@ -268,23 +278,27 @@ mod tests {
     #[test]
     fn rows_put_apps_first_and_only_some_update_alone() {
         let installed = [app("dolphin", "Dolphin", "Arch"), app("org.kde.krita", "Krita", "Flatpak")];
-        let rows = update_rows(&sample(), &installed);
+        let rows = update_rows(&sample(), &installed, Family::Arch);
+        assert_eq!(update_rows(&sample(), &installed, Family::Rpm)[0]["action"], "system"); // PackageKit updates everything at once
         let shown: Vec<(&str, &str, &str)> =
             rows.iter().map(|r| (r["name"].as_str().unwrap(), r["group"].as_str().unwrap(), r["action"].as_str().unwrap())).collect();
         assert_eq!(
             shown,
             [
-                ("Dolphin", "Apps", "system"),
+                ("Dolphin", "Apps", "update"),
                 ("org.kde.krita", "Apps", "update"),
                 ("abc", "Apps", "update"),
                 ("howlstore", "Apps", "update"),
-                ("linux", "System packages", "none"),
+                ("linux", "System packages", "update"),
                 ("paru", "System packages", "none"),
             ]
         );
         assert_eq!((rows[0]["icon"].as_str().unwrap(), rows[1]["icon"].as_str().unwrap()), ("dolphin-icon", "org.kde.krita-icon"));
         assert_eq!((rows[3]["icon"].as_str().unwrap(), rows[4]["icon"].as_str().unwrap()), ("io.github.laskywolf.HowlStore", "package-x-generic"));
         assert_eq!(rows[1]["version"], "Version 5.3");
+        let together = arch_update_job(&["krita".into(), "qt6-base".into()]);
+        assert_eq!((together["title"].as_str().unwrap(), together["lane"].as_str().unwrap()), ("Update krita and 1 more", "pacman"));
+        assert_eq!(strings(&together["args"])[1..], ["update", "krita", "qt6-base"]);
         assert!(rows[4]["version"].as_str().unwrap().starts_with("7.2.<span style=\"color:#da4453"));
     }
 
