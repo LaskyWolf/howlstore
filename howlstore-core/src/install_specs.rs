@@ -37,9 +37,6 @@ pub fn choose_package<'a>(packages: &'a [Package], label: &str) -> Option<&'a Pa
         .or_else(|| [Source::Repo, Source::Flatpak, Source::Aur].iter().find_map(|&s| packages.iter().find(|p| p.source == s && usable(p))))
 }
 
-/// Lane and job that install (or reinstall) `package`. AUR packages are built after a review of their build files, so they
-/// have no job here. `system_remotes`: the Flatpak remotes of the system installation; an origin that is not one of them (some
-/// catalogues name the origin "flatpak") installs from flathub.
 /// A PackageKit operation on one package. pkcon asks for the password itself; its exit code 5 ("nothing to do", e.g.
 /// already installed) counts as success.
 fn packagekit_job(title: String, pkcon_args: &[&str], package: &str) -> JobSpec {
@@ -47,29 +44,36 @@ fn packagekit_job(title: String, pkcon_args: &[&str], package: &str) -> JobSpec 
     JobSpec { title, program: "bash".into(), args: vec!["-c".into(), script, "howl-store-packagekit".into(), package.into()], ..Default::default() }
 }
 
+/// Lane and job that install (or reinstall) `package`. AUR packages are built after a review of their build files, so they
+/// have no job here. `system_remotes`: the Flatpak remotes of the system installation; an origin that is not one of them (some
+/// catalogues name the origin "flatpak") installs from flathub.
 pub fn install_job(name: &str, package: &Package, again: bool, system_remotes: &[String], manager: Manager) -> Result<(&'static str, JobSpec), String> {
     if !usable(package) {
         return Err(format!("{name} has no package that can be installed here."));
     }
     let title = format!("{} {name}", if again { "Reinstall" } else { "Install" });
-    let args = |list: &[&str]| list.iter().filter(|a| !a.is_empty()).map(|a| a.to_string()).collect();
     match package.source {
-        Source::Flatpak => {
-            let remote = if system_remotes.contains(&package.repo) { package.repo.as_str() } else { "flathub" };
-            let reinstall = if again { "--reinstall" } else { "" };
-            let args = args(&["install", "--system", "-y", "--noninteractive", reinstall, remote, &package.name]);
-            Ok(("flatpak", JobSpec { title, program: "flatpak".into(), args, ..Default::default() }))
-        }
-        Source::Repo if manager == Manager::PackageKit => {
-            let flags: &[&str] = if again { &["install", "-y", "--allow-reinstall"] } else { &["install", "-y"] };
-            Ok(("pacman", packagekit_job(title, flags, &package.name)))
-        }
-        Source::Repo => {
-            let reinstall = if again { "--reinstall" } else { "" };
-            Ok(("pacman", JobSpec { title, program: "pkexec".into(), args: root_args(&["install", reinstall, &package.name]), ..Default::default() }))
-        }
+        Source::Flatpak => Ok(("flatpak", flatpak_install_job(title, package, again, system_remotes))),
+        Source::Repo => Ok(("pacman", repo_install_job(title, package, again, manager))),
         Source::Aur => Err(format!("{name} is built from the AUR after a review of its build files.")),
     }
+}
+
+fn flatpak_install_job(title: String, package: &Package, again: bool, system_remotes: &[String]) -> JobSpec {
+    let remote = if system_remotes.contains(&package.repo) { package.repo.as_str() } else { "flathub" };
+    let reinstall = if again { "--reinstall" } else { "" };
+    let args: [&str; 7] = ["install", "--system", "-y", "--noninteractive", reinstall, remote, &package.name];
+    let args = args.iter().filter(|a| !a.is_empty()).map(|a| a.to_string()).collect();
+    JobSpec { title, program: "flatpak".into(), args, ..Default::default() }
+}
+
+fn repo_install_job(title: String, package: &Package, again: bool, manager: Manager) -> JobSpec {
+    if manager == Manager::PackageKit {
+        let flags: &[&str] = if again { &["install", "-y", "--allow-reinstall"] } else { &["install", "-y"] };
+        return packagekit_job(title, flags, &package.name);
+    }
+    let reinstall = if again { "--reinstall" } else { "" };
+    JobSpec { title, program: "pkexec".into(), args: root_args(&["install", reinstall, &package.name]), ..Default::default() }
 }
 
 /// Lane and job that remove `package`. `remove_unused`: also the Flatpak runtimes, or the dependencies, nothing else needs.
@@ -124,9 +128,32 @@ pub struct Permission {
     pub value: String,
 }
 
+fn permission(icon: &'static str, name: &'static str, value: impl Into<String>) -> Permission {
+    Permission { icon, name, value: value.into() }
+}
+
 /// The permissions in the `[Context]` group of `flatpak info -M` output.
 pub fn flatpak_permissions(manifest: &str) -> Vec<Permission> {
-    let mut context: Vec<(&str, Vec<&str>)> = Vec::new();
+    let context = context_entries(manifest);
+    // A key given twice counts with its last value.
+    let get = |key: &str| context.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+    let sockets = get("sockets");
+    let x11 = sockets.contains(&"x11") || sockets.contains(&"fallback-x11");
+    [
+        get("shared").contains(&"network").then(|| permission("network-wired", "Network", "Can use the internet")),
+        files_permission(&get("filesystems")),
+        devices_permission(&get("devices")),
+        x11.then(|| permission("preferences-system-windows", "Legacy display system", "Uses X11, which lets apps see other windows")),
+        sockets.contains(&"pulseaudio").then(|| permission("audio-volume-high", "Sound", "Can play and record audio")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The `key=value;value;` lines of the `[Context]` group, in order.
+fn context_entries(manifest: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut context = Vec::new();
     let mut in_context = false;
     for line in manifest.lines() {
         if line.starts_with('[') {
@@ -137,31 +164,24 @@ pub fn flatpak_permissions(manifest: &str) -> Vec<Permission> {
             context.push((key.trim(), value.split(';').filter(|v| !v.is_empty()).collect()));
         }
     }
-    let get = |key: &str| context.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap_or_default();
-    let (shared, sockets, devices, files) = (get("shared"), get("sockets"), get("devices"), get("filesystems"));
-    let mut rows = Vec::new();
-    let mut add = |icon, name, value: String| rows.push(Permission { icon, name, value });
-    if shared.contains(&"network") {
-        add("network-wired", "Network", "Can use the internet".into());
-    }
+    context
+}
+
+fn files_permission(files: &[&str]) -> Option<Permission> {
     if files.iter().any(|f| ["host", "host-os", "home"].contains(f)) {
         let home_only = files.contains(&"home") && !files.contains(&"host");
-        add("folder-red", "Files", if home_only { "Can read and change your home folder" } else { "Can read and change all your files" }.into());
-    } else if !files.is_empty() {
-        add("folder", "Files", format!("Can access: {}", files.join(", ")));
+        let value = if home_only { "Can read and change your home folder" } else { "Can read and change all your files" };
+        return Some(permission("folder-red", "Files", value));
     }
+    (!files.is_empty()).then(|| permission("folder", "Files", format!("Can access: {}", files.join(", "))))
+}
+
+fn devices_permission(devices: &[&str]) -> Option<Permission> {
+    let icon = "preferences-desktop-peripherals";
     if devices.contains(&"all") {
-        add("preferences-desktop-peripherals", "Devices", "Can use all devices, such as webcams and game controllers".into());
-    } else if !devices.is_empty() {
-        add("preferences-desktop-peripherals", "Devices", format!("Can use: {}", devices.join(", ")));
+        return Some(permission(icon, "Devices", "Can use all devices, such as webcams and game controllers"));
     }
-    if sockets.contains(&"x11") || sockets.contains(&"fallback-x11") {
-        add("preferences-system-windows", "Legacy display system", "Uses X11, which lets apps see other windows".into());
-    }
-    if sockets.contains(&"pulseaudio") {
-        add("audio-volume-high", "Sound", "Can play and record audio".into());
-    }
-    rows
+    (!devices.is_empty()).then(|| permission(icon, "Devices", format!("Can use: {}", devices.join(", "))))
 }
 
 #[cfg(test)]
@@ -244,5 +264,19 @@ mod tests {
         let files = flatpak_permissions("[Context]\nfilesystems=xdg-download;xdg-music:ro;\n");
         assert_eq!(files[0].value, "Can access: xdg-download, xdg-music:ro");
         assert!(flatpak_permissions("[Application]\nshared=network;\n").is_empty());
+    }
+
+    #[test]
+    fn broad_permissions() {
+        let manifest = "[Context]\nfilesystems=home;\nfilesystems=host;home;\ndevices=all;\nsockets=fallback-x11;\n[Session Bus Policy]\nsockets=pulseaudio;\n";
+        let rows = flatpak_permissions(manifest);
+        assert_eq!(
+            rows.iter().map(|r| (r.icon, r.value.as_str())).collect::<Vec<_>>(),
+            [
+                ("folder-red", "Can read and change all your files"),
+                ("preferences-desktop-peripherals", "Can use all devices, such as webcams and game controllers"),
+                ("preferences-system-windows", "Uses X11, which lets apps see other windows"),
+            ]
+        );
     }
 }
