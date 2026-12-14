@@ -5,6 +5,7 @@ import QtQuick.Layouts
 // The modeless Activity window of the sidebar control. Closing it hides it; operations keep running.
 Window {
     id: window
+    FocusColours { window: window }
     Shortcut { sequences: [StandardKey.Cancel]; onActivated: window.close() }  // Escape, as a QDialog
     property var store
     property var records: []    // store.activity, newest first
@@ -16,9 +17,9 @@ Window {
     width: 800
     height: 600
 
-    readonly property bool canClear: records.some(r => r.state !== "running" && r.state !== "waiting")
+    readonly property bool canClear: records.some(r => r.state !== "running" && r.state !== "waiting" && r.state !== "password")
     function stateText(r) {
-        return r.state === "waiting" ? "Waiting in the queue" : r.state === "running" ? "Running · progress unavailable"
+        return r.state === "waiting" ? "Waiting in the queue" : r.state === "password" ? "Waiting for your password" : r.state === "running" ? "Running · progress unavailable"
             : r.state === "done" ? "Done" : r.state === "cancelled" ? "Cancelled" : "Failed"
     }
 
@@ -60,7 +61,7 @@ Window {
                 bottomPadding: 10
                 contentItem: ColumnLayout {
                     spacing: 5
-                    Label { text: row.modelData.title + " · " + window.stateText(row.modelData); font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
+                    Label { text: row.modelData.title + " · " + window.stateText(row.modelData); textFormat: Text.PlainText; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
                     Label { text: "Package operation"; Layout.fillWidth: true }
                     ProgressBar {
                         visible: row.modelData.state === "running"

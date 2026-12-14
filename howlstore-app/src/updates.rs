@@ -28,7 +28,6 @@ pub mod qobject {
         #[qproperty(QString, problems)]
         /// JSON array of orphan packages {"name", "size"}
         #[qproperty(QString, orphans)]
-        #[qproperty(bool, orphans_loading)]
         /// The service restart that follows a System Update is queued; the store restarts after it when it must
         #[qproperty(bool, restart_after_services)]
         type Updates = super::UpdatesRust;
@@ -37,6 +36,10 @@ pub mod qobject {
         /// and the AppImages to compare.
         #[qinvokable]
         fn check(self: Pin<&mut Updates>, installed: &QString);
+
+        /// As check, but shows the list the tray saved when no package changed since; only AppImages are checked again.
+        #[qinvokable]
+        fn load(self: Pin<&mut Updates>, installed: &QString);
 
         /// The rows of the Updates page (JSON), named and grouped with the help of the installed list.
         #[qinvokable]
@@ -47,7 +50,7 @@ pub mod qobject {
         fn system_update_text(self: &Updates, last_update: &QString) -> QString;
 
         #[qinvokable]
-        fn system_update_job(self: &Updates, aur: bool, devel: bool) -> QString;
+        fn system_update_job(self: &Updates) -> QString;
 
         /// The update of one Flatpak, AppImage or the store; empty when it only updates with System Update.
         #[qinvokable]
@@ -83,9 +86,6 @@ pub mod qobject {
         #[qinvokable]
         fn job_ended(self: Pin<&mut Updates>, id: i32, code: i32, title: &QString, log: &QString) -> QString;
 
-        /// Deletes an AppImage (a file elsewhere goes to the trash) and its launcher. Empty, or why it failed.
-        #[qinvokable]
-        fn remove_app_image(self: &Updates, app: &QString) -> QString;
 
         /// Starts an installed app. Empty, or why it could not.
         #[qinvokable]
@@ -111,8 +111,17 @@ pub mod qobject {
         #[qinvokable]
         fn has_program(self: &Updates, name: &QString) -> bool;
 
+        /// Works out in the background which repository packages update together with `id`; `arch_update_planned`
+        /// gives the answer.
+        #[qinvokable]
+        fn plan_arch_update(self: Pin<&mut Updates>, id: &QString);
+
         #[qsignal]
         fn orphans_found(self: Pin<&mut Updates>);
+
+        /// JSON {"packages": [target first, then what comes along], "job"} or {"error"}.
+        #[qsignal]
+        fn arch_update_planned(self: Pin<&mut Updates>, id: QString, plan: QString);
     }
 
     impl cxx_qt::Threading for Updates {}
@@ -122,6 +131,7 @@ use chrono::{Local, NaiveDate};
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use howlstore_core::appimage_contents::read_contents;
 use howlstore_core::catalog::{Package, Source};
 use howlstore_core::install_specs::install_job;
 use howlstore_core::jobs::runs_replaced_files;
@@ -131,7 +141,10 @@ use howlstore_core::system_specs::{self as specs, InstalledApp};
 use howlstore_core::updates::{parse_services_to_restart, UpdateEntry};
 use howlstore_system::activity::find_executable;
 use howlstore_system::catalogue::flatpak_remotes;
-use howlstore_system::update_check::{check_all, InstalledImage, Sources, System};
+use howlstore_system::update_check::{arch_update_set, check_all, check_app_images, package_markers, read_found, saved_path, InstalledImage, Sources, System};
+
+/// How long the tray's list stays good when no package changes: it checks every 6 hours
+const SAVED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 60 * 60);
 use howlstore_system::{aur_remote, paths};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -233,7 +246,15 @@ fn start_detached(program: &str, args: &[&str]) -> bool {
 }
 
 impl qobject::Updates {
-    fn check(mut self: Pin<&mut Self>, installed: &QString) {
+    fn check(self: Pin<&mut Self>, installed: &QString) {
+        self.start_check(installed, false);
+    }
+
+    fn load(self: Pin<&mut Self>, installed: &QString) {
+        self.start_check(installed, true);
+    }
+
+    fn start_check(mut self: Pin<&mut Self>, installed: &QString, use_saved: bool) {
         if self.rust().loading {
             return;
         }
@@ -247,12 +268,28 @@ impl qobject::Updates {
                 .filter(|a| a.source == "AppImage" && !a.path.is_empty())
                 .map(|a| InstalledImage { id: a.id.clone(), name: a.name.clone(), path: PathBuf::from(&a.path) })
                 .collect();
+            // The tray's list holds every source but AppImages, without the installed Flatpak versions
+            let saved = if use_saved { read_found(&saved_path(), &package_markers(), SAVED_FOR) } else { None };
             let (found, news) = std::thread::scope(|scope| {
-                let news = scope.spawn(|| important_news(&System));
-                let found = check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION"));
+                // Arch and CachyOS news, for the System Update confirmation
+                let news = scope.spawn(|| if howlstore_system::system::current().is_arch() { important_news(&System) } else { Vec::new() });
+                let found = match &saved {
+                    Some((entries, _)) => {
+                        let mut found = check_app_images(&System, &images);
+                        let mut entries = entries.clone();
+                        for e in entries.iter_mut().filter(|e| e.source == "Flatpak" && e.from.is_empty()) {
+                            e.from = versions.get(&e.id).cloned().unwrap_or_default();
+                        }
+                        entries.append(&mut found.entries);
+                        found.entries = entries;
+                        found
+                    }
+                    None => check_all(&System, &versions, &images, env!("CARGO_PKG_VERSION"), howlstore_system::system::current()),
+                };
                 (found, news.join().unwrap_or_default())
             });
-            let time = Local::now().format("%H:%M").to_string();
+            let at = saved.map_or_else(Local::now, |(_, written)| written.into());
+            let time = at.format("%H:%M").to_string();
             let _ = thread.queue(move |mut updates| {
                 let entries: Vec<Value> =
                     found.entries.iter().map(|e| json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url })).collect();
@@ -274,17 +311,17 @@ impl qobject::Updates {
     }
 
     fn rows(&self, installed: &QString) -> QString {
-        text(&Value::from(specs::update_rows(&self.rust().found, &installed_list(installed))))
+        text(&Value::from(specs::update_rows(&self.rust().found, &installed_list(installed), howlstore_system::system::current().family)))
     }
 
     fn system_update_text(&self, last_update: &QString) -> QString {
         let since = NaiveDate::parse_from_str(&last_update.to_string(), "%Y-%m-%d").ok();
         let headlines = specs::news_since(&self.rust().news, since, Local::now().date_naive());
-        QString::from(&specs::system_update_text(&self.rust().found, &headlines))
+        QString::from(&specs::system_update_text(&self.rust().found, &headlines, howlstore_system::system::current().manager))
     }
 
-    fn system_update_job(&self, aur: bool, devel: bool) -> QString {
-        text(&specs::system_update_job(&self.rust().found, aur, devel, &store_program()))
+    fn system_update_job(&self) -> QString {
+        text(&specs::system_update_job(&self.rust().found, &store_program(), howlstore_system::system::current()))
     }
 
     fn update_one_job(&self, id: &QString, source: &QString) -> QString {
@@ -293,8 +330,19 @@ impl qobject::Updates {
             .found
             .iter()
             .find(|e| e.id == id && e.source == source)
-            .and_then(|e| specs::update_one_job(e, &store_program()))
+            .and_then(|e| specs::update_one_job(e, &store_program(), howlstore_system::system::current().family))
             .map_or_else(QString::default, |job| text(&job))
+    }
+
+    fn plan_arch_update(self: Pin<&mut Self>, id: &QString) {
+        let (id, thread) = (id.to_string(), self.qt_thread());
+        std::thread::spawn(move || {
+            let plan = match arch_update_set(&System, &id) {
+                Ok(packages) => json!({ "job": specs::arch_update_job(&packages), "packages": packages }),
+                Err(error) => json!({ "error": error }),
+            };
+            let _ = thread.queue(move |updates| updates.arch_update_planned(QString::from(&id), text(&plan)));
+        });
     }
 
     fn removal_option(&self, app: &QString) -> QString {
@@ -302,13 +350,22 @@ impl qobject::Updates {
     }
 
     fn removal_job(&self, app: &QString, extra: bool) -> QString {
-        text(&specs::removal_job(&installed_app(app), extra).unwrap_or_else(|error| json!({ "error": error })))
+        let image = installed_app(app);
+        if image.source == "AppImage" {
+            // A file, not a package: a helper run of this program removes it
+            let args = ["--remove-appimage", &image.path, &image.launcher];
+            return text(&json!({ "lane": "appimage", "title": format!("Remove {}", image.name), "program": store_program(), "args": args, "steps": [] }));
+        }
+        text(&specs::removal_job(&installed_app(app), extra, howlstore_system::system::current().manager).unwrap_or_else(|error| json!({ "error": error })))
     }
 
     fn leftovers(&self, app: &QString) -> QString {
         let app = installed_app(app);
         let home = paths::home();
-        let mut found = find_leftovers(&home, &[&app.id, &app.name]);
+        // An AppImage's folders are named after what it is inside, read now because its removal deletes the file
+        let inside = if app.source == "AppImage" { read_contents(Path::new(&app.path)).unwrap_or_default().names } else { Vec::new() };
+        let names: Vec<&str> = [&app.id, &app.name].into_iter().chain(&inside).map(String::as_str).collect();
+        let mut found = find_leftovers(&home, &names);
         if app.source == "Flatpak" {
             found.splice(0..0, flatpak_data(&home, &app.id)); // The app's own data folder first
         }
@@ -330,7 +387,7 @@ impl qobject::Updates {
             _ => return text(&json!({ "error": format!("{name} cannot be reinstalled here") })),
         };
         let remotes = if source == "Flatpak" { flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default() } else { Vec::new() };
-        match install_job(&name, &package, true, &remotes) {
+        match install_job(&name, &package, true, &remotes, howlstore_system::system::current().manager) {
             Ok((lane, spec)) => text(&json!({ "lane": lane, "title": spec.title, "program": spec.program, "args": spec.args, "steps": spec.steps })),
             Err(error) => text(&json!({ "error": error })),
         }
@@ -345,6 +402,7 @@ impl qobject::Updates {
             to: to.into(),
             source: source.into(),
             url: url.into(),
+            ..Default::default()
         };
         let mut found = Vec::new();
         if state == "available" || state == "apps" {
@@ -352,6 +410,7 @@ impl qobject::Updates {
                 entry("org.kde.krita", "Krita", "5.2.9", "5.3.0", "Flatpak", ""),
                 entry("org.gimp.GIMP", "GIMP", "3.0.4", "3.0.6", "Flatpak", ""),
                 entry("abc123", "Lotion", "", "v1.7.0", "AppImage", "https://example.invalid/Lotion.AppImage"),
+                entry("dolphin", "dolphin", "25.12.0-1", "25.12.1-1", "Arch", ""),
                 entry("systemd", "systemd", "262-1", "262.1-1", "Arch", ""),
                 entry("linux-cachyos", "linux-cachyos", "7.2.9-2", "7.2.11-1", "Arch", ""),
                 entry("paru", "paru", "2.0.4-1", "2.1.0-1", "AUR", ""),
@@ -418,27 +477,6 @@ impl qobject::Updates {
         text(&json!({ "next": next, "services": services, "systemDone": system_done, "message": message }))
     }
 
-    fn remove_app_image(&self, app: &QString) -> QString {
-        let app = installed_app(app);
-        let data = paths::data_home().join("HowlStore/appimages");
-        let path = Path::new(&app.path);
-        let ok = if app.path.is_empty() {
-            false
-        } else if path.starts_with(&data) {
-            std::fs::remove_file(path).is_ok()
-        } else {
-            // A file the user keeps elsewhere goes to the trash, not away for good
-            Command::new("gio").args(["trash", "--", &app.path]).status().is_ok_and(|s| s.success())
-        };
-        if !ok {
-            return QString::from(&format!("The file could not be deleted: {}", app.path));
-        }
-        if !app.launcher.is_empty() && Path::new(&app.launcher).starts_with(paths::home()) {
-            let _ = std::fs::remove_file(&app.launcher);
-        }
-        QString::default()
-    }
-
     fn open_app(&self, app: &QString) -> QString {
         let app = installed_app(app);
         if !app.launcher.is_empty() && find_executable("gio").is_some() && start_detached("gio", &["launch", &app.launcher]) {
@@ -454,13 +492,13 @@ impl qobject::Updates {
         if self.rust().orphans_loading {
             return;
         }
-        self.as_mut().set_orphans_loading(true);
+        self.as_mut().rust_mut().orphans_loading = true;
         let thread = self.qt_thread();
         std::thread::spawn(move || {
             let found: Vec<Value> = aur_remote::orphans(&System).iter().map(|o| json!({ "name": o.name, "size": o.size })).collect();
             let _ = thread.queue(move |mut updates| {
                 updates.as_mut().set_orphans(text(&Value::from(found)));
-                updates.as_mut().set_orphans_loading(false);
+                updates.as_mut().rust_mut().orphans_loading = false;
                 updates.orphans_found();
             });
         });

@@ -13,13 +13,20 @@ pub fn valid_package_name(name: &str) -> bool {
 /// The application ID a .flatpakref file installs (its `Name=` line in the `[Flatpak Ref]` group); `None` when there is none.
 pub fn flatpak_ref_id(text: &str) -> Option<String> {
     static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+$").unwrap());
+    flatpak_ref_value(text, "Name").filter(|id| ID.is_match(id))
+}
+
+/// The value of `key` in a .flatpakref file's `[Flatpak Ref]` group, such as `Url` (the source it installs from) or
+/// `RuntimeRepo` (a source it adds for the runtime); `None` when there is none.
+pub fn flatpak_ref_value(text: &str, key: &str) -> Option<String> {
     let mut in_ref = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             in_ref = line.eq_ignore_ascii_case("[Flatpak Ref]");
-        } else if let Some(id) = line.strip_prefix("Name=").filter(|_| in_ref) {
-            let id = id.trim();
-            return ID.is_match(id).then(|| id.to_string());
+        } else if let Some((name, value)) = line.split_once('=').filter(|_| in_ref) {
+            if name.trim() == key {
+                return Some(value.trim().to_string());
+            }
         }
     }
     None

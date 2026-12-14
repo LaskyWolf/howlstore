@@ -4,14 +4,15 @@
 use crate::command::{self, Output};
 use crate::http;
 use howlstore_core::appimage::{self, UpdateInfo};
-use howlstore_core::updates::{parse_arch_updates, parse_flatpak_updates, parse_self_update, UpdateEntry};
+use howlstore_core::distro::{Distro, Family, Manager};
+use howlstore_core::updates::{parse_arch_updates, parse_required_by, update_together, parse_flatpak_updates, parse_pkcon, parse_self_update, release_package, UpdateEntry};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const SLOW: Duration = Duration::from_secs(120);
 
@@ -50,20 +51,70 @@ impl Sources for System {
     }
 }
 
+/// The repository packages to update together with `target` (see `update_together`), `target` first. Refreshes
+/// checkupdates' own copy of the package databases first, so the choice is made on the versions about to be installed;
+/// the system's databases stay as they are until the update itself.
+pub fn arch_update_set(sources: &dyn Sources, target: &str) -> Result<Vec<String>, String> {
+    let out = sources.run("checkupdates", &[]);
+    let pending: HashSet<String> = match out.code {
+        0 => parse_arch_updates(&out.stdout, "Arch").into_iter().map(|e| e.id).collect(),
+        2 => HashSet::new(),
+        _ => return Err(format!("Cannot check the repositories: {}", out.stderr.trim())),
+    };
+    if !pending.contains(target) {
+        return Err(format!("{target} has no update waiting any more. Check for updates again."));
+    }
+    let mut names: Vec<&str> = pending.iter().map(String::as_str).collect();
+    names.sort();
+    let required_by = parse_required_by(&sources.run("pacman", &[&["-Qi"], names.as_slice()].concat()).stdout);
+    let db = checkupdates_db();
+    update_together(target, &pending, &required_by, |targets| {
+        let mut args = vec!["-Sp", "--needed", "--dbpath", &db, "--print-format", "%n", "--"];
+        args.extend(targets.iter().map(String::as_str));
+        let out = sources.run("pacman", &args);
+        if out.ok() {
+            Ok(out.stdout.lines().map(str::to_string).collect())
+        } else {
+            Err(format!("pacman cannot plan the update: {}", out.stderr.trim()))
+        }
+    })
+}
+
+/// Where checkupdates keeps its copy of the databases: $CHECKUPDATES_DB, else checkup-db-<uid> in $TMPDIR or /tmp.
+fn checkupdates_db() -> String {
+    use std::os::unix::fs::MetadataExt;
+    std::env::var("CHECKUPDATES_DB").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| {
+        let tmp = std::env::var("TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".into());
+        let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
+        format!("{}/checkup-db-{uid}", tmp.trim_end_matches('/'))
+    })
+}
+
 /// `flatpak_versions`: installed Flatpak app id -> version, shown as "from". `current`: the running store's version.
-pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, String>, images: &[InstalledImage], current: &str) -> Found {
+pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, String>, images: &[InstalledImage], current: &str, distro: &Distro) -> Found {
+    let pacman = distro.manager == Manager::Pacman;
     thread::scope(|scope| {
         let store = scope.spawn(|| {
+            // The store updates itself with the package built for this system, which the system's package manager installs
+            if distro.manager == Manager::None || release_package(distro.family).is_none() {
+                return Vec::new();
+            }
             // Offline or rate limited: no entry, nothing to report
             let json = sources.get("https://api.github.com/repos/LaskyWolf/howlstore/releases/latest", 0).unwrap_or_default();
             // Installed as the old woofstore package (the bridge old WoofStore updaters install): the latest release counts as
             // newer, and its update swaps the package for howlstore
-            let bridge = sources.run("pacman", &["-Q", "woofstore"]).code == 0;
+            let bridge = pacman && sources.run("pacman", &["-Q", "woofstore"]).code == 0;
             let entry = parse_self_update(&String::from_utf8_lossy(&json), if bridge { "0" } else { current });
             entry.map(|e| if bridge { UpdateEntry { from: format!("{current} (WoofStore)"), ..e } } else { e }).into_iter().collect::<Vec<_>>()
         });
         // Exit codes: checkupdates 2 and paru 1 mean "nothing to update"; a missing tool (-1) is skipped.
         let arch = scope.spawn(|| {
+            if distro.manager == Manager::PackageKit {
+                return packagekit_updates(sources, distro.family);
+            }
+            if !pacman {
+                return Ok(Vec::new());
+            }
             let out = sources.run("checkupdates", &[]);
             match out.code {
                 0 => Ok(parse_arch_updates(&out.stdout, "Arch")),
@@ -72,6 +123,9 @@ pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, Strin
             }
         });
         let aur = scope.spawn(|| {
+            if !pacman {
+                return Vec::new();
+            }
             let out = sources.run("paru", &["-Qua"]);
             if out.ok() {
                 parse_arch_updates(&out.stdout, "AUR")
@@ -102,6 +156,94 @@ pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, Strin
         found.problems.extend(images.problems);
         found
     })
+}
+
+/// Where the tray keeps its last check, so the store can show it without checking again. AppImages are not in it.
+pub fn saved_path() -> PathBuf {
+    crate::paths::cache().join("updates-found.json")
+}
+
+/// Files whose time changes when packages are installed, updated or removed: pacman's database and Flatpak's marker.
+pub fn package_markers() -> Vec<PathBuf> {
+    vec!["/var/lib/pacman/local".into(), "/var/lib/flatpak/.changed".into(), crate::paths::data_home().join("flatpak/.changed")]
+}
+
+pub fn save_found(path: &Path, entries: &[UpdateEntry]) -> io::Result<()> {
+    let list: Vec<_> =
+        entries.iter().map(|e| serde_json::json!({ "id": e.id, "name": e.name, "from": e.from, "to": e.to, "source": e.source, "url": e.url, "sha1": e.sha1 })).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A store that opens meanwhile reads the old file or the new one, never half of one
+    let partial = path.with_extension("partial");
+    std::fs::write(&partial, serde_json::Value::from(list).to_string())?;
+    std::fs::rename(&partial, path)
+}
+
+/// The saved list and when it was written, while it is still true: no package changed since (`markers`) and it is
+/// younger than `max_age`.
+pub fn read_found(path: &Path, markers: &[PathBuf], max_age: Duration) -> Option<(Vec<UpdateEntry>, SystemTime)> {
+    let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    if written.elapsed().map_or(true, |age| age > max_age) {
+        return None;
+    }
+    if markers.iter().filter_map(|m| std::fs::metadata(m).and_then(|m| m.modified()).ok()).any(|changed| changed > written) {
+        return None;
+    }
+    let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let field = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let entries = list
+        .iter()
+        .map(|v| UpdateEntry {
+            id: field(v, "id"),
+            name: field(v, "name"),
+            from: field(v, "from"),
+            to: field(v, "to"),
+            source: field(v, "source"),
+            url: field(v, "url"),
+            sha1: field(v, "sha1"),
+        })
+        .collect();
+    Some((entries, written))
+}
+
+/// System packages with updates, from PackageKit; the installed versions come from rpm or dpkg, which pkcon does not
+/// print. Exit code 5 means there is nothing to update.
+fn packagekit_updates(sources: &dyn Sources, family: Family) -> Result<Vec<UpdateEntry>, String> {
+    let out = sources.run("pkcon", &["get-updates", "--plain"]);
+    if out.code == 5 {
+        return Ok(Vec::new());
+    }
+    if !out.ok() {
+        return Err(format!("System packages: {}", out.stderr.trim()));
+    }
+    let found = parse_pkcon(&out.stdout);
+    let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+    let installed = installed_versions(sources, family, &names);
+    Ok(found
+        .iter()
+        .map(|p| UpdateEntry {
+            id: p.name.clone(),
+            name: p.name.clone(),
+            from: installed.get(&p.name).cloned().unwrap_or_default(),
+            to: p.version.clone(),
+            source: "Arch".into(), // The key every page uses for the system's repository packages
+            ..Default::default()
+        })
+        .collect())
+}
+
+/// Installed version of each package in `names`, asked of rpm or dpkg in one call.
+pub fn installed_versions(sources: &dyn Sources, family: Family, names: &[&str]) -> HashMap<String, String> {
+    if names.is_empty() {
+        return HashMap::new();
+    }
+    let out = match family {
+        Family::Rpm => sources.run("rpm", &[&["-q", "--qf", "%{NAME}\t%{EVR}\n", "--"], names].concat()),
+        Family::Deb => sources.run("dpkg-query", &[&["-W", "-f", "${Package}\t${Version}\n", "--"], names].concat()),
+        _ => return HashMap::new(),
+    };
+    out.stdout.lines().filter_map(|l| l.split_once('\t')).map(|(n, v)| (n.to_string(), v.to_string())).collect()
 }
 
 fn sha1_of(path: &std::path::Path) -> io::Result<String> {
@@ -161,6 +303,7 @@ fn check_one(sources: &dyn Sources, image: &InstalledImage) -> Found {
             to: if version.is_empty() { "newer".into() } else { version },
             source: "AppImage".into(),
             url: target.unwrap_or(guessed_url),
+            sha1: newest,
         });
     }
     found
@@ -170,6 +313,21 @@ fn check_one(sources: &dyn Sources, image: &InstalledImage) -> Found {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn saved_list_lasts_until_a_package_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, marker) = (dir.path().join("found.json"), dir.path().join(".changed"));
+        let hour = Duration::from_secs(3600);
+        std::fs::write(&marker, "").unwrap();
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(SystemTime::now() - hour).unwrap();
+        let entry = UpdateEntry { id: "linux".into(), name: "linux".into(), from: "1".into(), to: "2".into(), source: "Arch".into(), ..Default::default() };
+        save_found(&path, std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(read_found(&path, std::slice::from_ref(&marker), hour).map(|(e, _)| e), Some(vec![entry]));
+        assert!(read_found(&path, std::slice::from_ref(&marker), Duration::ZERO).is_none(), "too old");
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(SystemTime::now() + hour).unwrap();
+        assert!(read_found(&path, &[marker], hour).is_none(), "a package changed after the check");
+    }
 
     #[derive(Default)]
     struct Fake {
@@ -199,18 +357,41 @@ mod tests {
         fake.outputs.insert("paru".into(), out(1, "", "")); // Nothing to update
         fake.outputs.insert("flatpak".into(), out(1, "", "remote down\n"));
         fake.pages.insert("https://api.github.com/repos/LaskyWolf/howlstore/releases/latest".into(), br#"{"tag_name":"v9.0.0"}"#.to_vec());
-        let found = check_all(&fake, &HashMap::new(), &[], "1.3.0");
+        let found = check_all(&fake, &HashMap::new(), &[], "1.3.0", &arch());
         let names: Vec<_> = found.entries.iter().map(|e| (e.name.as_str(), e.source.as_str())).collect();
         assert_eq!(names, [("HowlStore", "HowlStore"), ("linux", "Arch")]);
         assert_eq!(found.problems, ["Flatpak: remote down"]);
         fake.outputs.insert("checkupdates".into(), out(2, "", "")); // Nothing to update
         fake.outputs.remove("flatpak"); // Not installed: skipped
-        let found = check_all(&fake, &HashMap::new(), &[], "9.0.0");
+        let found = check_all(&fake, &HashMap::new(), &[], "9.0.0", &arch());
         assert!(found.entries.is_empty() && found.problems.is_empty());
         // Still the woofstore package: the same version is offered, to swap it for howlstore
         fake.outputs.insert("pacman".into(), out(0, "woofstore 9.0.0-1\n", ""));
-        let found = check_all(&fake, &HashMap::new(), &[], "9.0.0");
+        let found = check_all(&fake, &HashMap::new(), &[], "9.0.0", &arch());
         assert_eq!((found.entries[0].from.as_str(), found.entries[0].to.as_str()), ("9.0.0 (WoofStore)", "9.0.0"));
+    }
+
+    fn arch() -> Distro {
+        howlstore_core::distro::detect("ID=arch\n", false)
+    }
+
+    #[test]
+    fn fedora_asks_packagekit_and_rpm() {
+        let mut fake = Fake::default();
+        fake.outputs.insert("pkcon".into(), out(0, "Results:\nBug fix      xz-1:5.8.1-4.fc41.x86_64 (updates)\n", ""));
+        fake.outputs.insert("rpm".into(), out(0, "xz\t1:5.8.1-3.fc41\n", ""));
+        fake.outputs.insert("checkupdates".into(), out(0, "linux 1-1 -> 2-1\n", "")); // Never asked on Fedora
+        let fedora = howlstore_core::distro::detect("ID=fedora\n", true);
+        let found = check_all(&fake, &HashMap::new(), &[], "1.0.0", &fedora);
+        let rows: Vec<_> = found.entries.iter().map(|e| (e.name.as_str(), e.from.as_str(), e.to.as_str())).collect();
+        assert_eq!(rows, [("xz", "1:5.8.1-3.fc41", "1:5.8.1-4.fc41")]);
+        assert_eq!(fake.asked.lock().unwrap().len(), 1, "the store's own release is asked for");
+        let without_packagekit = howlstore_core::distro::detect("ID=fedora\n", false);
+        fake.asked.lock().unwrap().clear();
+        assert!(check_all(&fake, &HashMap::new(), &[], "1.0.0", &without_packagekit).entries.is_empty());
+        assert!(fake.asked.lock().unwrap().is_empty(), "nothing could install the store's package");
+        fake.outputs.insert("pkcon".into(), out(5, "There are no updates available at this time.\n", ""));
+        assert!(check_all(&fake, &HashMap::new(), &[], "1.0.0", &fedora).entries.is_empty());
     }
 
     /// An AppImage file whose update information points at `info`.

@@ -9,6 +9,7 @@ QtObject {
     readonly property bool ended: job.state === "done" || job.state === "failed"
     readonly property bool ok: job.state === "done"
     readonly property bool failed: job.state === "failed"
+    readonly property bool password: job.state === "password"   // Held until the store is unlocked
     readonly property var steps: job.steps && job.steps.length ? job.steps : ["Prepare", "Run"]
     readonly property int step: ok ? steps.length : Math.min(job.step ?? 0, steps.length - 1)
     property string log: ""

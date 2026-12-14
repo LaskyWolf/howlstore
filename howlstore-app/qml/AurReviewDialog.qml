@@ -6,6 +6,7 @@ import QtQuick.Layouts
 // nothing is built until the person ticks the box. Closing the window cancels the whole install.
 Window {
     id: dialog
+    FocusColours { window: dialog }
     Shortcut { sequences: [StandardKey.Cancel]; onActivated: dialog.close() }  // Escape, as a QDialog
     required property var review
     property var sample: null  // A review shown without the AUR, for screenshots (HOWLSTORE_PREVIEW contains "aur-sample")

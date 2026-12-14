@@ -99,7 +99,6 @@ Item {
         contentWidth: width
         contentHeight: outer.implicitHeight + 16 + 32
         boundsBehavior: Flickable.StopAtBounds
-        acceptedButtons: Qt.NoButton  // Wheel and scroll bar only, as a QScrollArea
         clip: true
         ScrollBar.vertical: ScrollBar { id: bar }
 
@@ -168,46 +167,28 @@ Item {
                     Layout.minimumWidth: 112
                     onClicked: details.remove()
                 }
-                // The source menu: clicking anywhere on it opens the menu; with one source there is nothing to choose
-                ToolButton {
-                    id: sourceButton
-                    flat: false
-                    icon.name: "package-x-generic"
-                    text: details.chosen
-                    display: AbstractButton.TextBesideIcon
+                // The source of the app; with one source there is nothing to choose
+                StoreComboBox {
+                    id: sourceBox
+                    growLeft: true
+                    wheelEnabled: false  // Scrolling the page must not change where the app comes from
+                    iconName: "package-x-generic"
+                    model: details.app.packages ?? []
+                    textRole: "text"
+                    displayText: details.chosen
                     enabled: details.labels.length > 1
-                    // Room for the drop-down arrow, drawn here since a Qt Quick ToolButton has no menu-button mode
-                    Layout.preferredWidth: implicitWidth + (details.labels.length > 1 ? 30 : 0)
                     Layout.preferredHeight: 36
                     Accessible.name: "Choose source"
-                    ToolTip.visible: hovered
+                    ToolTip.visible: hovered && !popup.visible
                     ToolTip.delay: 700
                     ToolTip.text: "Choose software source"
-                    onClicked: sourceMenu.popup(sourceButton, 0, sourceButton.height)
-                    AppIcon {
-                        visible: details.labels.length > 1
-                        icon: "arrow-down"
-                        width: 16; height: 16
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    Menu {
-                        id: sourceMenu
-                        popupType: Popup.Native
-                        Instantiator {
-                            model: details.app.packages ?? []
-                            delegate: MenuItem {
-                                required property var modelData
-                                text: modelData.text
-                                checkable: true
-                                checked: modelData.label === details.chosen
-                                onTriggered: details.platform = modelData.label
-                            }
-                            onObjectAdded: (index, item) => sourceMenu.insertItem(index, item)
-                            onObjectRemoved: (index, item) => sourceMenu.removeItem(item)
-                        }
-                    }
+                    onActivated: index => details.platform = details.labels[index]
+                    // A choice or a new list resets the index, so it is set again instead of bound
+                    function follow() { currentIndex = details.labels.indexOf(details.chosen) }
+                    onModelChanged: Qt.callLater(follow)
+                    onCountChanged: follow()
+                    onDisplayTextChanged: follow()
+                    Component.onCompleted: follow()
                 }
             }
 

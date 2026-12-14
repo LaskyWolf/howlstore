@@ -1,5 +1,5 @@
-# Builds the pacman package for each published release and attaches it with its checksum. The in-app updater downloads
-# these two files instead of compiling; without them it builds from the source archive.
+# Builds the packages for each published release (pacman, rpm, deb) and attaches them with their checksums. The in-app
+# updater downloads them instead of compiling; on Arch, without them it builds from the source archive.
 name: Release package
 
 on:
@@ -20,7 +20,7 @@ jobs:
     container: archlinux:base-devel
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      PACKAGE: howlstore-x86_64.pkg.tar.zst  # The name the updater asks for (RELEASE_PACKAGE in howlstore-core/src/updates.rs)
+      PACKAGE: howlstore-x86_64.pkg.tar.zst  # The name the updater asks for (release_package in howlstore-core/src/updates.rs)
     steps:
       - name: Install git and the GitHub CLI
         run: pacman -Syu --noconfirm git github-cli
@@ -54,3 +54,46 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$PACKAGE" "$PACKAGE.sha256" woofstore-x86_64.pkg.tar.zst woofstore-x86_64.pkg.tar.zst.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+
+  # The same store for Fedora and Debian, each built on its own system so it links that system's Qt.
+  # The in-app updater on those systems downloads these files (release_package in howlstore-core/src/updates.rs).
+  other-systems:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - format: rpm
+            image: fedora:latest
+            # lld: GNU ld drops a Qt library the generated code needs (qt-build-utils picks lld when it is installed)
+            setup: dnf -y install git gh cargo gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel polkit-qt6-1-devel rpm-build
+            package: howlstore-x86_64.rpm
+          - format: deb
+            # Debian's own Rust is too old for the dependencies; this image is Debian 13 with current Rust
+            image: rust:1-trixie
+            setup: apt-get update && apt-get -y install gh qt6-base-dev qt6-declarative-dev libpolkit-qt6-1-dev pkg-config dpkg-dev
+            package: howlstore-amd64.deb
+    container: ${{ matrix.image }}
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Install the build tools
+        run: ${{ matrix.setup }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build and package
+        run: |
+          cargo build --release --locked -p howlstore-app -p howlstore-system
+          packaging/build-package.sh ${{ matrix.format }} target/release/howl-store .
+          case "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)" in
+            "${TAG#v}") ;;
+            *) echo "::error::Cargo.toml's version does not match $TAG"; exit 1 ;;
+          esac
+          sha256sum ${{ matrix.package }} > ${{ matrix.package }}.sha256
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" ${{ matrix.package }} ${{ matrix.package }}.sha256 --clobber --repo "$GITHUB_REPOSITORY"

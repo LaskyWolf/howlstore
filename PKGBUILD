@@ -9,7 +9,7 @@ pkgdesc="Software store and system updater for CachyOS and Arch: Flathub, pacman
 arch=(x86_64)
 url="https://github.com/LaskyWolf/howlstore"
 license=(GPL-3.0-or-later)
-depends=(qt6-base qt6-declarative qqc2-desktop-style libnotify polkit pacman-contrib expac git diffutils breeze-icons archlinux-appstream-data)
+depends=(qt6-base qt6-declarative qt6-imageformats qqc2-desktop-style libnotify polkit polkit-qt6 pacman-contrib expac git diffutils breeze-icons archlinux-appstream-data)
 makedepends=(cargo)
 optdepends=(
   'flatpak: Flathub apps and their updates'
@@ -22,18 +22,11 @@ options=(!lto !debug)
 build() {
   cd "$startdir"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --locked -p howlstore-app
+  cargo build --release --locked -p howlstore-app -p howlstore-system
 }
 
 _files() {
-  install -Dm755 "$srcdir/target/release/howl-store" "$pkgdir/usr/bin/howl-store"
-  # The steps that need root, and the polkit actions that give their password dialog HowlStore's messages
-  install -Dm755 "$startdir/packaging/howlstore-root" "$pkgdir/usr/lib/howlstore/howlstore-root"
-  install -Dm644 "$startdir/packaging/io.github.laskywolf.howlstore.policy" "$pkgdir/usr/share/polkit-1/actions/io.github.laskywolf.howlstore.policy"
-  install -Dm644 "$startdir/io.github.laskywolf.HowlStore.desktop" "$pkgdir/usr/share/applications/io.github.laskywolf.HowlStore.desktop"
-  install -Dm644 "$startdir/icons/io.github.laskywolf.HowlStore.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.laskywolf.HowlStore.svg"
-  install -d "$pkgdir/usr/share/howlstore"
-  cp -r "$startdir/metadata" "$pkgdir/usr/share/howlstore/metadata"
+  "$startdir/packaging/install-files.sh" "$pkgdir" "$srcdir/target/release/howl-store"
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
 

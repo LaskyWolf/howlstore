@@ -1,4 +1,5 @@
 import QtQuick
+import org.howlstore.app
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
@@ -21,7 +22,7 @@ Item {
     }
     readonly property var storeUpdate: JSON.parse(updates.entries).find(e => e.source === "HowlStore") ?? null
     readonly property var shown: {
-        const query = search.text.trim().toLowerCase(), source = filter.currentText
+        const query = search.text.trim().toLowerCase(), source = filter.currentValue
         const key = a => a.name.toLowerCase()
         return apps.filter(a => (source === "All sources" || a.source === source)
                                 && (a.name.toLowerCase().includes(query) || a.id.toLowerCase().includes(query)))
@@ -30,8 +31,10 @@ Item {
     readonly property var entries: shown.map(app => {
         const managed = app.source !== "Other"  // Only apps with a package manager or one of our files can be removed here
         // One quiet line: what the app is, or its version when its publisher says nothing.
+        // An AppImage whose publisher names no place to look for updates says so.
         let line = app.summary !== "" ? app.summary : app.version !== "" ? "Version " + app.version : ""
         if (app.id === "howlstore" && storeUpdate) line = "Version " + storeUpdate.to + " is available on GitHub. Update it in Updates."
+        if (app.source === "AppImage" && app.remote !== "") line = [app.remote, line].filter(t => t !== "").join(" · ")
         return {
             name: app.name, summary: line, icon: app.icon, installed: true, badge: app.source,
             metadata: [app.source, app.remote, app.scope, app.version].filter(t => t !== "").join(" · "),
@@ -41,7 +44,7 @@ Item {
 
     // What a row's Reinstall shows while its operation waits or runs
     readonly property var operations: ({
-        job: name => page.window.activity.find(a => (a.state === "running" || a.state === "waiting") && (a.title === "Reinstall " + name || a.title === "Remove " + name)),
+        job: name => page.window.activity.find(a => ["running", "waiting", "password"].includes(a.state) && (a.title === "Reinstall " + name || a.title === "Remove " + name)),
         busy: entry => page.operations.job(entry.name) !== undefined,
         label: entry => { const job = page.operations.job(entry.name); return job && job.title.startsWith("Remove") ? "Removing…" : "Reinstalling…" }
     })
@@ -60,17 +63,13 @@ Item {
     }
     property var removing: null
     function remove(app) {
-        if (app.source === "AppImage") {  // A file, not a package
-            if (!window.dialogs.question("Remove " + app.name, "This deletes the AppImage file:\n" + app.path)) return
-            const problem = updates.removeAppImage(JSON.stringify(app))
-            if (problem !== "") window.dialogs.warning("Cannot remove " + app.name, problem)
-            store.loadInstalled()
-            return
-        }
+        const image = app.source === "AppImage"  // A file, not a package: nothing to ask besides its leftovers
         const option = updates.removalOption(JSON.stringify(app))
-        if (option === "") return
+        if (option === "" && !image) return
         removing = app
-        removeWindow.ask(app.name, [{ text: option, checked: true }], JSON.parse(updates.leftovers(JSON.stringify(app))), app.icon ?? "")
+        removeWindow.note = !image ? "" : app.path.includes("/HowlStore/appimages/") ? "Deletes the store's copy of the AppImage."
+            : "Moves the AppImage to the trash: " + app.path
+        removeWindow.ask(app.name, image ? [] : [{ text: option, checked: true }], JSON.parse(updates.leftovers(JSON.stringify(app))), app.icon ?? "")
     }
     RemoveWindow {
         id: removeWindow
@@ -79,7 +78,7 @@ Item {
         registry: page.window
         onAccepted: (options, paths) => {
             const app = page.removing
-            const op = JSON.parse(page.updates.removalJob(JSON.stringify(app), options[0]))
+            const op = JSON.parse(page.updates.removalJob(JSON.stringify(app), options[0] === true))
             if (op.error) { removeWindow.close(); page.window.dialogs.warning("Cannot remove " + app.name, op.error); return }
             const id = page.window.queueJob(op.lane, op, { icon: app.icon ?? "" })
             page.updates.rememberLeftovers(id, app.name, JSON.stringify(paths))
@@ -187,6 +186,7 @@ Item {
             Layout.fillWidth: true
             TextField {
                 id: search
+                background: FieldBack {}
                 placeholderText: "Search installed software"
                 Accessible.name: "Search installed software"
                 Layout.fillWidth: true
@@ -207,12 +207,16 @@ Item {
                     onClicked: search.clear()
                 }
             }
-            ComboBox {
+            StoreComboBox {
                 id: filter
-                model: ["All sources", "Flatpak", "Arch", "AUR / local", "AppImage", "Other"]
+                // "Arch" is the key of the system's repository packages; it shows the system's name
+                textRole: "text"
+                valueRole: "value"
+                model: [["All sources", "All sources"], ["Flatpak", "Flatpak"], [SystemInfo.arch ? "Arch" : SystemInfo.name, "Arch"],
+                        ["AUR / local", "AUR / local"], ["AppImage", "AppImage"], ["Other", "Other"]]
+                    .filter(([, value]) => SystemInfo.arch || value !== "AUR / local").map(([text, value]) => ({ text, value }))
                 Accessible.name: "Installed software source"
                 Layout.minimumHeight: 38
-                Layout.preferredWidth: 102  // The width Breeze gives the QComboBox for these items
             }
             Button {
                 Layout.preferredWidth: 38

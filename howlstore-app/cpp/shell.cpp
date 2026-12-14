@@ -1,6 +1,8 @@
 // cxx-qt-lib has no QApplication, and the KDE style for Qt Quick Controls needs one, so the window starts here. One window per
 // user: a second start (a KRunner suggestion, a link, the menu) hands its request to the running one over the session bus.
 #include "shell.h"
+#include "agent.h"
+#include <PolkitQt1/Subject>
 #include <QApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -10,6 +12,11 @@
 #include <QPointer>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QDir>
+#include <QFileSystemWatcher>
+#include <QMenu>
+#include <QProcess>
+#include <QSystemTrayIcon>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -27,6 +34,7 @@ static QPointer<QWindow> mainWindow;  // Message boxes stay on top of it when no
 bool message_box(int kind, const QString &title, const QString &text) {
     QMessageBox box(kind == 1 ? QMessageBox::Warning : kind == 2 ? QMessageBox::Question : QMessageBox::Information, title, text,
                     kind == 2 ? QMessageBox::Yes | QMessageBox::No : QMessageBox::Ok);
+    box.setTextFormat(Qt::PlainText);  // Names from files and catalogues are shown as written, never as markup
     box.winId();  // Creates the native window, so it can be tied to the window that asked
     if (QWindow *parent = QGuiApplication::focusWindow() ? QGuiApplication::focusWindow() : mainWindow.data()) box.windowHandle()->setTransientParent(parent);
     return box.exec() == (kind == 2 ? QMessageBox::Yes : QMessageBox::Ok);
@@ -91,12 +99,20 @@ int run_shell(rust::Str url, rust::Str link) {
 
     QQmlApplicationEngine engine;
     engine.addImageProvider("icon", new IconProvider);
+    // HowlStore's own password agent, for this process only: polkit asks it when the store itself runs pkexec. When it
+    // cannot register, polkit asks the desktop's agent as before.
+    auto *agent = new RootAgent(&app);
+    if (!agent->registerListener(PolkitQt1::UnixProcessSubject(QCoreApplication::applicationPid()), "/io/github/laskywolf/HowlStore/PasswordAgent"))
+        qWarning("HowlStore: cannot register its password agent; the desktop's agent asks instead");
+    else engine.rootContext()->setContextProperty("rootAgent", agent);
     engine.load(QUrl(QString::fromUtf8(url.data(), int(url.size()))));
     if (engine.rootObjects().isEmpty()) return 1;
     QObject *root = engine.rootObjects().first();
     mainWindow = qobject_cast<QWindow *>(root);
     // HOWLSTORE_PREVIEW: a page and states to show for a screenshot, e.g. "installed,expanded" (see Main.qml)
     if (qEnvironmentVariableIsSet("HOWLSTORE_PREVIEW")) root->setProperty("preview", qEnvironmentVariable("HOWLSTORE_PREVIEW"));
+    // "password": a real polkit request to the store's own agent, to see its window (nothing runs: the check quits first)
+    if (check && qEnvironmentVariable("HOWLSTORE_PREVIEW").split(',').contains("password")) (new QProcess(&app))->start("pkexec", {"/usr/bin/true"});
     OpenService open(root);
     if (!check && bus.isConnected()) bus.registerVirtualObject("/", &open);
     if (!request.isEmpty()) QMetaObject::invokeMethod(root, "openRequest", Q_ARG(QVariant, request));
@@ -170,5 +186,70 @@ int run_shell(rust::Str url, rust::Str link) {
             app.quit();
         });
     }
+    return app.exec();
+}
+
+// `howl-store --tray`, started at login: the store's line icon in the system tray. Every 6 hours, and when pacman or
+// Flatpak change the installed packages, it runs `program --check-updates` at the lowest priority. That check prints the
+// number of updates first, then notifies. A click on the icon opens the Updates page.
+int run_tray(rust::Str program_path) {
+    static int argc = 1;
+    static char name[] = "howl-store";
+    static char *argv[] = {name, nullptr};
+    QApplication app(argc, argv);
+    app.setApplicationName("HowlStore");
+    app.setOrganizationName("HowlStore");
+    app.setDesktopFileName("io.github.laskywolf.HowlStore");
+    app.setQuitOnLastWindowClosed(false);
+    auto bus = QDBusConnection::sessionBus();
+    if (bus.isConnected() && !bus.registerService(QString(service) + ".Tray")) return 0;  // Already in the tray
+    const QString program = QString::fromUtf8(program_path.data(), int(program_path.size()));
+
+    QSystemTrayIcon tray(QIcon::fromTheme("io.github.laskywolf.HowlStore-symbolic"));
+    tray.setToolTip("HowlStore");
+    const auto openUpdates = [program] { QProcess::startDetached(program, {"--updates"}); };
+    QProcess check;
+    bool counted = false;
+    const auto start = [&] {
+        if (check.state() != QProcess::NotRunning) return;
+        counted = false;
+        tray.setToolTip("HowlStore: checking for updates…");
+        check.start("nice", {"-n", "19", "ionice", "-c", "3", program, "--check-updates"});
+    };
+    QObject::connect(&check, &QProcess::readyReadStandardOutput, [&] {
+        if (counted || !check.canReadLine()) return;
+        counted = true;
+        const int count = check.readLine().trimmed().toInt();
+        tray.setToolTip(count == 0 ? "HowlStore: up to date" : count == 1 ? "HowlStore: 1 update available"
+                                                                          : QString("HowlStore: %1 updates available").arg(count));
+    });
+    QObject::connect(&check, &QProcess::finished, [&] { if (!counted) tray.setToolTip("HowlStore: couldn't check for updates"); });
+
+    QMenu menu;
+    menu.addAction(QIcon::fromTheme("system-software-update"), "Show updates", openUpdates);
+    menu.addAction(QIcon::fromTheme("view-refresh"), "Check now", start);
+    menu.addSeparator();
+    menu.addAction(QIcon::fromTheme("application-exit"), "Quit", &app, &QCoreApplication::quit);
+    tray.setContextMenu(&menu);
+    QObject::connect(&tray, &QSystemTrayIcon::activated, [&](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger) openUpdates();
+    });
+    tray.show();
+
+    QTimer every;
+    QObject::connect(&every, &QTimer::timeout, start);
+    every.start(6 * 60 * 60 * 1000);
+    QTimer::singleShot(5 * 60 * 1000, start);  // Gives the network and the desktop time to start
+    // Installed packages changed (an update ran): count again once things settle
+    QTimer settle;
+    settle.setSingleShot(true);
+    settle.setInterval(2 * 60 * 1000);
+    QObject::connect(&settle, &QTimer::timeout, start);
+    QFileSystemWatcher installed;
+    // pacman's database folder, and the file Flatpak touches after each change (system and user installs)
+    for (const QString &path : {QString("/var/lib/pacman/local"), QString("/var/lib/flatpak/.changed"), QDir::homePath() + "/.local/share/flatpak/.changed"})
+        if (QFile::exists(path)) installed.addPath(path);
+    QObject::connect(&installed, &QFileSystemWatcher::directoryChanged, [&settle] { settle.start(); });
+    QObject::connect(&installed, &QFileSystemWatcher::fileChanged, [&settle] { settle.start(); });
     return app.exec();
 }

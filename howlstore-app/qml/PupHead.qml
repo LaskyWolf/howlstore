@@ -4,6 +4,9 @@ import QtQuick
 Item {
     id: head
     property bool sleep: false
+    property bool keyed: false  // A key replaces the tag
+    property real lean: 0       // How far the head is turned: the key keeps pointing down
+    property real sway: 0       // How far the pup's movement swings the key
     property real mouth: 0      // 0 closed, 1 open
     property real earFront: 0   // degrees, around the ear's base
     property real earBack: 0
@@ -31,5 +34,28 @@ Item {
     Blob { visible: !head.sleep; d: draw.circle(8.5, -14, 2.5); fill: draw.nose }
     Blob { visible: !head.sleep; d: draw.circle(9.4, -14.9, 0.9); fill: "white" }
     Blob { d: "M-9 -1 Q0 5 9 1"; stroke: draw.collar; strokeWidth: 4 }
-    Blob { d: draw.circle(1, 4.5, 2.6); fill: draw.tag }
+    Blob { visible: !head.keyed; d: draw.circle(1, 4.5, 2.6); fill: draw.tag }
+    Item {  // The key: every shape twice, the wider dark one behind it as the outline
+        id: key
+        visible: head.keyed
+        readonly property bool moves: (typeof catalog === "undefined" ? 1 : catalog.animationFactor()) > 0  // KDE's animation speed
+        property real swing: 0
+        SequentialAnimation {  // Once, when the store unlocks
+            id: jingle
+            NumberAnimation { target: key; property: "swing"; from: 0; to: 34; duration: 160; easing.type: Easing.OutCubic }
+            NumberAnimation { target: key; property: "swing"; to: -26; duration: 300; easing.type: Easing.InOutSine }
+            NumberAnimation { target: key; property: "swing"; to: 17; duration: 290; easing.type: Easing.InOutSine }
+            NumberAnimation { target: key; property: "swing"; to: -9; duration: 280; easing.type: Easing.InOutSine }
+            NumberAnimation { target: key; property: "swing"; to: 0; duration: 260; easing.type: Easing.InOutSine }
+        }
+        onVisibleChanged: if (visible && moves) jingle.restart()
+        transform: Rotation { origin.x: 1; origin.y: 4; angle: key.swing - head.lean + (key.moves ? head.sway : 0) }
+        readonly property string shaft: "M1 14 L1 25 M1 20.2 L4.6 20.2 M1 24 L5.4 24"
+        Blob { d: draw.circle(1, 5, 2); stroke: draw.nose; strokeWidth: 2.8 }
+        Blob { d: key.shaft; stroke: draw.nose; strokeWidth: 4.8 }
+        Blob { d: draw.circle(1, 10.8, 3.6); stroke: draw.nose; strokeWidth: 5 }
+        Blob { d: key.shaft; stroke: draw.tag; strokeWidth: 2.4 }
+        Blob { d: draw.circle(1, 10.8, 3.6); stroke: draw.tag; strokeWidth: 2.6 }
+        Blob { d: draw.circle(1, 5, 2); stroke: draw.tag; strokeWidth: 1.2 }
+    }
 }

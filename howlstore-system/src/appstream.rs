@@ -1,4 +1,5 @@
-//! AppStream catalogues: the descriptions, icons and screenshots of apps, published by Arch (`archlinux-appstream-data`),
+//! AppStream catalogues: the descriptions, icons and screenshots of apps, published by the system (Arch's
+//! `archlinux-appstream-data`, Fedora's `appstream-data`, Debian's DEP-11 files in [`crate::dep11`]),
 //! by every Flatpak remote, and by HowlStore itself for apps nobody else describes.
 //!
 //! The files are read as a stream: Flathub's catalogue is about 50 MB of XML, and a tree of it would need several
@@ -81,6 +82,14 @@ impl Component {
         found
     }
 
+    /// For catalogues without icon files (Debian's, by default): the largest https icon, else the theme icon name.
+    pub fn fallback_icon(&self) -> Option<&str> {
+        let remote = self.icons.iter().filter(|i| i.kind == "remote" && i.value.starts_with("https://")).max_by_key(|i| i.width);
+        // A stock icon is a theme name; a path or address there would make the window load a file or a page
+        let stock = self.icons.iter().find(|i| i.kind == "stock" && !i.value.contains('/') && !i.value.contains(':'));
+        remote.or(stock).map(|i| i.value.as_str())
+    }
+
     /// Up to `limit` https screenshot addresses, each the image closest to 900 × 500.
     pub fn screenshot_urls(&self, limit: usize) -> Vec<String> {
         self.screenshots
@@ -133,7 +142,7 @@ impl Language {
     }
 
     /// 0 = not this language; otherwise higher is better.
-    fn score(&self, lang: Option<&str>) -> u8 {
+    pub(crate) fn score(&self, lang: Option<&str>) -> u8 {
         match lang {
             None | Some("") => 1,
             Some(l) if !self.full.is_empty() && l == self.full => 3,
@@ -144,7 +153,7 @@ impl Language {
 }
 
 fn attribute(element: &BytesStart, name: &[u8]) -> Option<String> {
-    element.attributes().flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.unescape_value().ok()).map(|v| v.into_owned())
+    element.attributes().flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()).map(|v| v.into_owned())
 }
 
 /// A localised value: the best-scoring candidate wins, the first one on a tie.
@@ -167,7 +176,14 @@ impl Localised {
 pub fn read_catalogue(path: &Path, icon_root: Option<PathBuf>, language: &Language) -> Result<Vec<Component>, String> {
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let reader: Box<dyn Read> = if path.extension().is_some_and(|e| e == "gz") { Box::new(GzDecoder::new(file)) } else { Box::new(file) };
-    parse_catalogue(BufReader::new(reader), icon_root, language).map_err(|e| format!("{}: {e}", path.display()))
+    let name = path.to_string_lossy();
+    let found = if name.ends_with(".yml") || name.ends_with(".yml.gz") {
+        crate::dep11::parse_dep11(BufReader::new(reader), language)
+    } else {
+        parse_catalogue(BufReader::new(reader), language).map_err(|e| e.to_string())
+    };
+    let found = found.map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(found.into_iter().map(|c| Component { icon_root: icon_root.clone(), ..c }).collect())
 }
 
 /// Writes the XML of an element's children back as text: the markup of descriptions.
@@ -175,9 +191,18 @@ fn inner_markup<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language:
     let mut markup = String::new();
     let mut depth = 0usize;
     let mut skip_depth: Option<usize> = None; // Inside a paragraph in another language
+    let mut run = String::new(); // Text not yet added to the markup
     loop {
         buf.clear();
-        match reader.read_event_into(buf)? {
+        let event = reader.read_event_into(buf)?;
+        if !matches!(event, Event::Text(_) | Event::GeneralRef(_)) && !run.is_empty() {
+            markup.push_str(&run.split_whitespace().collect::<Vec<_>>().join(" "));
+            if run.ends_with(char::is_whitespace) && !run.trim().is_empty() {
+                markup.push(' ');
+            }
+            run.clear();
+        }
+        match event {
             Event::Start(e) => {
                 depth += 1;
                 if skip_depth.is_none() && language.score(attribute(&e, b"xml:lang").as_deref()) == 0 {
@@ -206,15 +231,19 @@ fn inner_markup<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language:
                 }
                 depth -= 1;
             }
+            // Kept escaped, as the result is markup. Text and entities (`&amp;`) come as separate events, so they are
+            // gathered and their whitespace squeezed when the run ends.
             Event::Text(t) => {
                 if skip_depth.is_none() {
-                    // Kept escaped: the result is markup
-                    let raw = String::from_utf8_lossy(t.as_ref()).into_owned();
-                    markup.push_str(&raw.split_whitespace().collect::<Vec<_>>().join(" "));
-                    if raw.ends_with(char::is_whitespace) && !raw.trim().is_empty() {
-                        markup.push(' ');
-                    }
+                    run.push_str(&String::from_utf8_lossy(t.as_ref()));
                 }
+                continue;
+            }
+            Event::GeneralRef(r) => {
+                if skip_depth.is_none() {
+                    run.push_str(&format!("&{};", String::from_utf8_lossy(r.as_ref())));
+                }
+                continue;
             }
             Event::CData(t) => {
                 if skip_depth.is_none() {
@@ -236,7 +265,8 @@ fn text_of<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -> Result<Stri
             Event::Start(_) => depth += 1,
             Event::End(_) if depth == 0 => return Ok(text.trim().to_string()),
             Event::End(_) => depth -= 1,
-            Event::Text(t) => text.push_str(&t.unescape().map(|t| t.into_owned()).unwrap_or_default()),
+            Event::Text(t) => text.push_str(&t.decode().unwrap_or_default()),
+            Event::GeneralRef(r) => text.push_str(&howlstore_core::news::entity(&r).unwrap_or_default()),
             Event::CData(t) => text.push_str(&String::from_utf8_lossy(t.as_ref())),
             Event::Eof => return Ok(text.trim().to_string()),
             _ => {}
@@ -259,7 +289,7 @@ fn skip<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -> Result<(), qui
     }
 }
 
-pub fn parse_catalogue<R: BufRead>(input: R, icon_root: Option<PathBuf>, language: &Language) -> Result<Vec<Component>, quick_xml::Error> {
+pub fn parse_catalogue<R: BufRead>(input: R, language: &Language) -> Result<Vec<Component>, quick_xml::Error> {
     let mut reader = Reader::from_reader(input);
     let mut buf = Vec::new();
     let mut origin = String::new();
@@ -274,7 +304,7 @@ pub fn parse_catalogue<R: BufRead>(input: R, icon_root: Option<PathBuf>, languag
                 let mut scratch = Vec::new();
                 let component = parse_component(&mut reader, &mut scratch, language)?;
                 if kind == "desktop-application" || kind == "desktop" {
-                    components.push(Component { origin: origin.clone(), icon_root: icon_root.clone(), ..component });
+                    components.push(Component { origin: origin.clone(), ..component });
                 }
             }
             Event::Eof => break,
@@ -419,7 +449,7 @@ fn releases<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>, language: &La
 }
 
 /// "2024-05-17" (or a longer ISO date) to seconds since 1970, midnight UTC.
-fn date_seconds(date: &str) -> Option<i64> {
+pub(crate) fn date_seconds(date: &str) -> Option<i64> {
     let mut parts = date.get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
     let y = if month <= 2 { year - 1 } else { year };
@@ -486,11 +516,13 @@ pub fn catalogue_files(home: &Path, extra: &[PathBuf]) -> Vec<CatalogueFile> {
     let os_roots = [
         PathBuf::from("/usr/share/swcatalog"),
         PathBuf::from("/var/cache/swcatalog"),
+        PathBuf::from("/var/lib/swcatalog"),
         PathBuf::from("/usr/share/app-info"),
         PathBuf::from("/var/cache/app-info"),
+        PathBuf::from("/var/lib/app-info"),
     ];
     for root in os_roots.iter().chain(extra) {
-        for folder in ["xml", "xmls"] {
+        for folder in ["xml", "xmls", "yaml"] {
             let Ok(entries) = fs::read_dir(root.join(folder)) else { continue };
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| is_catalogue(p)).collect();
             paths.sort();
@@ -498,24 +530,37 @@ pub fn catalogue_files(home: &Path, extra: &[PathBuf]) -> Vec<CatalogueFile> {
         }
     }
     let arch = std::env::consts::ARCH;
-    for installation in [PathBuf::from("/var/lib/flatpak"), home.join(".local/share/flatpak")] {
-        let Ok(remotes) = fs::read_dir(installation.join("appstream")) else { continue };
-        let mut remotes: Vec<PathBuf> = remotes.flatten().map(|e| e.path()).collect();
-        remotes.sort();
-        for remote in remotes {
-            let active = remote.join(arch).join("active");
-            // The uncompressed file when both exist: no need to unpack it
-            if let Some(path) = ["appstream.xml", "appstream.xml.gz"].iter().map(|n| active.join(n)).find(|p| p.exists()) {
-                found.push(CatalogueFile { path, icons: IconLayout::Direct(active.join("icons")) });
-            }
+    for remote in flatpak_lists(home) {
+        let active = remote.join(arch).join("active");
+        // The uncompressed file when both exist: no need to unpack it
+        if let Some(path) = ["appstream.xml", "appstream.xml.gz"].iter().map(|n| active.join(n)).find(|p| p.exists()) {
+            found.push(CatalogueFile { path, icons: IconLayout::Direct(active.join("icons")) });
         }
     }
     found
 }
 
+/// The folders of the Flatpak remotes' app lists: the system installation's, then the user's.
+fn flatpak_lists(home: &Path) -> Vec<PathBuf> {
+    let mut lists = Vec::new();
+    for installation in [PathBuf::from("/var/lib/flatpak"), home.join(".local/share/flatpak")] {
+        let Ok(remotes) = fs::read_dir(installation.join("appstream")) else { continue };
+        let mut remotes: Vec<PathBuf> = remotes.flatten().map(|e| e.path()).collect();
+        remotes.sort();
+        lists.extend(remotes);
+    }
+    lists
+}
+
+/// When Flatpak last checked one of its app lists online, also when nothing was new. None when it never did.
+pub fn flatpak_lists_checked(home: &Path) -> Option<std::time::SystemTime> {
+    let stamp = |remote: &PathBuf| fs::metadata(remote.join(std::env::consts::ARCH).join(".timestamp")).and_then(|m| m.modified()).ok();
+    flatpak_lists(home).iter().filter_map(stamp).max()
+}
+
 fn is_catalogue(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    name.ends_with(".xml") || name.ends_with(".xml.gz")
+    [".xml", ".xml.gz", ".yml", ".yml.gz"].iter().any(|end| name.ends_with(end))
 }
 
 /// Every desktop app of every catalogue file. Files that cannot be read are reported, the rest still load.
@@ -584,20 +629,20 @@ mod tests {
 
     #[test]
     fn components_with_their_language() {
-        let it = parse_catalogue(CATALOGUE.as_bytes(), None, &Language::new("it_IT.UTF-8")).unwrap();
+        let it = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("it_IT.UTF-8")).unwrap();
         assert_eq!(it.len(), 2); // The runtime is not an app
         let krita = &it[0];
         assert_eq!((krita.id.as_str(), krita.origin.as_str(), krita.name.as_str()), ("org.kde.krita", "flathub", "Krita IT"));
         assert_eq!(krita.description, "<p>Paint &amp; draw.</p><ul><li>Brushes</li></ul>");
         assert_eq!(krita.keywords, ["dipingere"]);
-        let en = parse_catalogue(CATALOGUE.as_bytes(), None, &Language::new("en_US.UTF-8")).unwrap();
+        let en = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("en_US.UTF-8")).unwrap();
         assert_eq!((en[0].name.as_str(), en[0].keywords.as_slice()), ("Krita", ["paint".to_string()].as_slice()));
         assert_eq!(en[1].name, "Legacy");
     }
 
     #[test]
     fn bundle_links_releases_and_screenshots() {
-        let krita = parse_catalogue(CATALOGUE.as_bytes(), None, &Language::new("C")).unwrap().remove(0);
+        let krita = parse_catalogue(CATALOGUE.as_bytes(), &Language::new("C")).unwrap().remove(0);
         assert_eq!(krita.flatpak_ref(), Some(("org.kde.krita".into(), "stable".into())));
         assert_eq!(krita.desktop_id.as_deref(), Some("org.kde.krita.desktop"));
         assert_eq!(krita.urls[1], ("bugtracker".into(), "https://bugs.kde.org".into()));

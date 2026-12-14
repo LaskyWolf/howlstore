@@ -1,15 +1,17 @@
 <div align="center">
 
-<img src=".github/assets/banner.svg" width="100%" alt="HowlStore: one store and updater for Arch Linux" />
+<img src=".github/assets/banner.svg" width="100%" alt="HowlStore: one store and updater for Linux" />
 
 [![Rust](https://img.shields.io/badge/Rust-cxx--qt-dea584?logo=rust&logoColor=white)](Cargo.toml)
 [![Qt 6](https://img.shields.io/badge/Qt_Quick-6-41CD52?logo=qt&logoColor=white)](howlstore-app/qml)
 [![KDE](https://img.shields.io/badge/desktop-KDE-1d99f3?logo=kde&logoColor=white)](https://kde.org)
 [![Arch Linux](https://img.shields.io/badge/Arch-CachyOS-1793d1?logo=archlinux&logoColor=white)](https://cachyos.org)
+[![Fedora](https://img.shields.io/badge/Fedora-51a2da?logo=fedora&logoColor=white)](https://fedoraproject.org)
+[![Debian](https://img.shields.io/badge/Debian_13-a80030?logo=debian&logoColor=white)](https://www.debian.org)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-**One software store and system updater for CachyOS and Arch Linux.**
-Flathub, pacman repositories and the AUR in one catalogue.
+**One software store and system updater for Arch Linux, CachyOS, Fedora and Debian.**
+Flathub, the system's repositories, AppImages and, on Arch, the AUR in one catalogue.
 
 <img src="previews/explore.png" width="31%" alt="Explore" />&nbsp;
 <img src="previews/installed.png" width="31%" alt="Installed" />&nbsp;
@@ -25,20 +27,20 @@ Flathub, pacman repositories and the AUR in one catalogue.
 
 | | |
 | --- | --- |
-| 📦 **One catalogue** | Flathub, pacman (including CachyOS) and the AUR. The same app from several sources is one entry with a source menu. |
-| 🔄 **One System Update button** | A full `pacman -Syu`, then AUR, Flatpak and AppImage updates, then a list of orphan packages. |
-| 📰 **News before upgrades** | The confirmation lists Arch and CachyOS news since your last update. |
+| 📦 **One catalogue** | Flathub, the system's repositories (pacman, or dnf and apt through PackageKit) and, on Arch, the AUR. The same app from several sources is one entry with a source menu. |
+| 🔄 **One System Update button** | The system upgrade first, then AUR, Flatpak and AppImage updates. |
+| 📰 **News before upgrades** | On Arch and CachyOS the confirmation lists their news since your last update. |
 | 🧊 **Native Qt 6 and KDE** | Rust with a Qt Quick interface in the Plasma style. It follows your KDE theme. |
 
 ## Install
 
-On Arch Linux or CachyOS:
+On Arch Linux, CachyOS, Fedora, or Debian 13 and newer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LaskyWolf/howlstore/main/install.sh | bash
 ```
 
-The script builds a normal pacman package (`howlstore`) and installs it. It asks for your password through `sudo`, and pacman asks you to confirm. Run the same command again to update. To uninstall:
+On Arch the script builds a normal pacman package (`howlstore`) from the source. On Fedora and Debian it downloads the package built for the latest release (from HowlStore 2.1.0 on), checks its SHA-256, and installs it with `dnf` or `apt`, which also install what it needs. It asks for your password through `sudo`, and the package manager asks you to confirm. Run the same command again to update. Ubuntu and Linux Mint get the Debian package; they are not tested. To uninstall:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LaskyWolf/howlstore/main/install.sh | bash -s -- --uninstall
@@ -46,44 +48,69 @@ curl -fsSL https://raw.githubusercontent.com/LaskyWolf/howlstore/main/install.sh
 
 From a clone of this repository, `makepkg -s` and then `sudo pacman -U howlstore-[0-9]*.pkg.tar.*` do the same. The build also makes a `woofstore` package: older WoofStore versions update through it, and it is not needed otherwise.
 
-Optional programs: `flatpak` for Flathub apps, `paru` for AUR packages and AUR updates, `devtools` to build AUR packages in a clean chroot.
+Optional programs: `flatpak` for Flathub apps; on Arch, `paru` to find AUR updates and `devtools` to build AUR packages in a clean chroot.
 
-## What it does
+### What changes between systems
 
-- **Explore:** every app from Flathub, the pacman repositories (including CachyOS) and the AUR. The same app from several sources is one entry with a source menu. Search suggests names as you type; packages without app metadata appear under Other packages. The home page has featured apps and a Trending / Popular / New / Updated module for Flathub. The search and filters stay at the top while you scroll.
-- **Installed:** the apps in your application menu, like the Start menu: Flatpaks, Arch packages, AUR/local packages, AppImages and other launchers (Steam game shortcuts are left out). Add AppImage and Add Flatpak accept files by click or drop and use the normal install window.
-- **Updates:** checks Arch, AUR, Flatpak and AppImage updates when the store starts and on demand.
-  - **System Update** is the one button for everything: a full system upgrade (`pacman -Syu`) first, then the AUR packages, Flatpak apps and AppImages, then a list of orphan packages. Arch does not support updating one package alone, so the Arch rows have no button of their own. The button takes the accent colour while the system has updates and is grey otherwise. The sidebar badge is red when the system has updates and accent-coloured when only apps do.
+The store reads `/etc/os-release` when it starts and picks the tools of that system.
+
+| | Arch, CachyOS | Fedora | Debian |
+| --- | --- | --- | --- |
+| System packages | `pacman`, through the root helper | PackageKit (`pkcon`), which asks for the password itself | PackageKit (`pkcon`) |
+| App descriptions and icons | `archlinux-appstream-data` | `appstream-data` | `appstream` (Debian's DEP-11 files; the package turns on apt's icon download) |
+| AUR, orphan packages, service restarts, news in the confirmation | ✓ | – | – |
+| Restart notice after a kernel update | new kernel in `/usr/lib/modules` | `needs-restarting -r` | `/run/reboot-required` |
+| The store's own update | the release's pacman package, or a build from source | the release's `.rpm` | the release's `.deb` |
+
+## Features
+
+- **Explore:** every app from Flathub, the system's repositories and, on Arch, the AUR. The same app from several sources is one entry with a source menu. Search suggests names as you type; packages without app metadata appear under Other packages. The home page has featured apps and a Trending / Popular / New / Updated module for Flathub. The search and filters stay at the top while you scroll.
+- **Installed:** the apps in your application menu, like the Start menu: Flatpaks, system packages, AUR/local packages, AppImages and other launchers (Steam game shortcuts are left out). Add AppImage and Add Flatpak accept files by click or drop and use the normal install window.
+- **Updates:** checks system, AUR, Flatpak and AppImage updates when the store starts and on demand.
+  - **System Update** is the one button for everything: a full system upgrade (`pacman -Syu` on Arch, `pkcon update` elsewhere) first, then Flatpak apps and AppImages, then, on Arch, a list of orphan packages. AUR updates, when you include them, are reviewed one by one while the system updates, and build as their own operation after it. On Arch each repository package also has its own Update button. Arch packages are built to update together, so the store first finds the waiting updates of the packages that depend on it, which were rebuilt for its new version; when there are any, it lists them and updates them all in one run, or nothing. On Fedora and Debian system packages update together, so their rows have no button of their own. Clicking an installed app's row opens its page, as on Installed. The button takes the accent colour while the system has updates and is grey otherwise. The sidebar badge is red when the system has updates and accent-coloured when only apps do.
   - The run does not depend on the store: it keeps going if you close HowlStore, and a shutdown or suspend waits for it. Its output is saved in `~/.local/share/HowlStore/HowlStore/job/`; after the run the last one stays in `last-job.log` there. Open the store again to see how it ended. After an upgrade the store restarts itself only if the upgrade replaced a file it is running from (for example Qt); otherwise it keeps running.
-  - **HowlStore itself:** the Updates page lists a new HowlStore when GitHub has a newer release than the one running. It has its own Update button, and System Update includes it as the last step: it downloads the package GitHub Actions built for that release, checks its SHA-256, and installs it with `pacman -U`. If the release has no package or the checksum does not match, it builds the release with makepkg instead (the password is asked once more for that step). The store restarts, and opens the Updates page again, only when the files it runs from were replaced (its own new version, or a library such as Qt); otherwise it keeps running.
+  - **HowlStore itself:** the Updates page lists a new HowlStore when GitHub has a newer release than the one running. It has its own Update button, and System Update includes it as the last step: it downloads the package GitHub Actions built for that release (pacman, rpm or deb), checks its SHA-256, and installs it with `pacman -U` or `pkcon install-local`. A package that does not match its checksum is not installed. On Arch, if the release has no package, it builds the release with makepkg instead (the password is asked once more for that step). The store restarts, and opens the Updates page again, only when the files it runs from were replaced (its own new version, or a library such as Qt); otherwise it keeps running.
   - The News page has a Filters button like Explore's that opens coloured topic buttons (Security, Gaming, Desktop, Hardware, Apps, Linux); with none chosen it shows everything. A topic comes from the source, the feed's own categories and words in the title and summary.
-  - Before the upgrade, the confirmation lists Arch and CachyOS news published since your last System Update, so a manual intervention is read before it matters.
-  - If `pacman -Syu` fails, nothing else is updated. A failure in the AUR, Flatpak or AppImage step is reported and the next step still runs.
-  - **Development (git) packages:** their version number rarely changes, so the list cannot show when they have news. The confirmation window has an option that adds `paru --devel`: paru asks each project for new commits and rebuilds the ones that have some. It is slower.
-  - AUR updates are built without the review step the store requires for a first install.
+  - On Arch, before the upgrade, the confirmation lists Arch and CachyOS news published since your last System Update, so a manual intervention is read before it matters.
+  - If the system upgrade fails, nothing else is updated. A failure in the Flatpak or AppImage step is reported and the next step still runs.
+  - **AppImages** update over https only, and a download must match the SHA-1 its publisher's `.zsync` file gives, or the old copy stays.
+  - **Development (git) packages:** their version number rarely changes, so the list cannot show when they have news. The confirmation window has an option that asks `paru --devel` which ones have new commits; those are reviewed and rebuilt too. It is slower.
+  - **AUR updates** go through the same review as a first install: each recipe is shown, with what changed since you last approved it, and nothing is built until you approve it. They build in the clean chroot, and each keeps its install reason.
+  - **Tray icon:** `howl-store --tray` starts at login and keeps the store's line icon in the system tray. Its tooltip says how many updates are waiting; a click opens the Updates page, and its menu has Check now and Quit. It checks 5 minutes after login, every 6 hours and 2 minutes after pacman or Flatpak change the installed packages, at the lowest CPU and disk priority: the system (`checkupdates` on Arch, which uses a copy of the package database and needs no password; `pkcon get-updates` elsewhere), the AUR, Flatpak and HowlStore itself. AppImages are checked when the store opens. When the list of updates changes, a notification lists them; clicking it opens the Updates page (`howl-store --updates`). Turn it off in System Settings > Autostart, or remove `/etc/xdg/autostart/io.github.laskywolf.HowlStore.Tray.desktop` from your session with `cp /etc/xdg/autostart/io.github.laskywolf.HowlStore.Tray.desktop ~/.config/autostart/ && echo Hidden=true >> ~/.config/autostart/io.github.laskywolf.HowlStore.Tray.desktop`.
   - After an update that installs a new kernel, a desktop notification offers to restart.
 - **News:** cards with cover pictures in two or three columns, with search, from Arch Linux, CachyOS, the Linux kernel, KDE, LWN.net, 9to5Linux, Phoronix, GamingOnLinux, OMG! Ubuntu, Fedora Magazine, Linuxiac and It's FOSS. The page starts with the newest two articles per source; Show more adds more. Unread news from Arch Linux and CachyOS put an accent badge on the sidebar icon.
 - **Desktop links:** the installer makes HowlStore the program for `appstream:` links and for `.flatpakref` and `.flatpak` files. KRunner's "Install" suggestions and a downloaded `.flatpakref` of a catalogue app open on that app's page; a file for an app the catalogue does not list asks before it installs. Starting the store again hands the request to the open window. By hand: `gio mime application/vnd.flatpak.ref io.github.laskywolf.HowlStore.desktop` (and the same for `application/vnd.flatpak` and `x-scheme-handler/appstream`).
 - **Activity:** history of package operations. Click an entry to reopen its window.
 
-Run the store as your normal user. Steps that need root run through one small helper, `/usr/lib/howlstore/howlstore-root`, started with `pkexec`. It accepts only its own requests (install, install files, install Flatpak files, remove, upgrade, restart services) and checks every package name, file and service. Its polkit actions give the password dialog HowlStore's message, for example "HowlStore needs your password to install software.", and one password covers the next few minutes. The chroot tools and `paru` ask through `sudo`, with a KDialog or Zenity prompt.
+Run the store as your normal user. Steps that need root run through one small helper, `/usr/lib/howlstore/howlstore-root`, started with `pkexec`. It accepts only its own requests (install, install files, install Flatpak files, remove, upgrade, restart services) and checks every package name, file and service. Package and Flatpak files are copied into a folder only root can open, then checked and installed from there, so they cannot change in between. Its polkit actions give the password dialog HowlStore's message, for example "HowlStore needs your password to install software." The chroot tools ask through `sudo`, with a KDialog or Zenity prompt.
+
+**One password for 10 minutes** (installed store on Arch): an operation that needs root waits in its window, behind a fence on the progress rail, and HowlStore asks for the password there itself:
+
+- The store registers its own polkit agent for its own process only. Other programs keep KDE's password window. If the agent cannot register, KDE's window asks instead.
+- The question shows what polkit unlocks: the action's description and id (`io.github.laskywolf.howlstore.unlock`) and the account whose password it wants. It follows every step PAM asks for: a password, a code, a fingerprint or face prompt, several in a row. "Not now" cancels the operation.
+- The right password starts `howlstore-root serve` (`/usr/lib/howlstore/howlstore-keeper`), which stays for 10 minutes. During that time the store's operations reach the root helper through a socket in `/run/howlstore` without asking again. The sidebar shows the pup with a key, the time left and a Lock button.
+- The keeper runs only the steps of operations the store started. When an operation starts, the store sends the keeper its root steps over the keeper's private stdin: an exact request, or for AUR builds and the self-update, the verb and the folders its files may come from. The keeper runs a request only if it matches one of these, and each one once; a step it does not run asks with `pkexec`. Installs that another program asked for over D-Bus (a `.flatpakref` file) never get one, so polkit always asks for them.
+- It answers only a process of the same user that runs `/usr/bin/howl-store` and was started by that store through processes of that user only (checked with `SO_PEERCRED`, `SO_PEERPIDFD` where the kernel has it, and `/proc`). An AUR build's PKGBUILD runs under `sudo`, so it cannot use the unlock. A request must arrive whole within 5 seconds, and the keeper checks again that it is still unlocked before it runs one.
+- While the keeper is in use, every operation runs with a `PATH` of root-owned folders only, starting with `/usr/lib/howlstore/bin`, whose `pkexec` asks the keeper first. A program placed in a folder the user can write is never found by name inside an operation. The store makes itself non-dumpable, so other programs of the user cannot attach to it.
+- It closes after 10 minutes, on Lock, or as soon as the store quits. A step after that asks with `pkexec` as before. An AUR build that outlasts the 10 minutes asks again to install, and its chroot steps still ask through `sudo`.
+- Limits: the typed password passes through Qt and polkit's agent library, which keep copies HowlStore cannot wipe. A program of the same user that attaches to a running operation can use that operation's own steps before it does. Fedora and Debian use PackageKit, whose questions come from KDE's window.
 
 ## Installing and removing
 
 Install, Reinstall and Remove run the real package manager in the background, one operation at a time, with a progress window (steps, one status line, "Show details" for the raw output).
 
 - **Flatpak:** `flatpak install --system -y <remote> <id>`.
-- **Repository:** `pacman -S --needed --noconfirm <name>`, through the root helper.
-- **AUR:** the store downloads the build files, shows the AUR facts (maintainer, votes, dates), lists lines to read twice (downloads, `curl | sh`, install scripts, unusual source hosts, skipped checksums) and shows what changed since you last approved the package. The Build button stays off until you tick "I read the recipe". It then builds in a clean chroot (package `devtools`) and installs only the built file with `pacman -U`, through the root helper. The chroot lives in `~/.cache/HowlStore/chroot` and uses the repositories of your `/etc/pacman.conf`, so dependencies from `multilib` or CachyOS resolve. The first build creates it (about 1 GB, a few minutes, asks for your password); later builds only update it. A chroot keeps the build away from your files; it is not a sandbox, and the installed package runs as root. Dependencies that no repository has are looked up in the AUR (up to 8 packages in all): you review the build files of each one, they are built first in the same chroot, and they are installed as dependencies before the package itself. A dependency that is neither in the repositories nor in the AUR stops the install with its name. Build files are downloaded under `~/.cache/HowlStore/aur-build`, not `/tmp`.
-- **AppImage:** copied to `~/.local/share/HowlStore/appimages` and added to the app menu, without being run. Updates need the update information the publisher embeds in the file (`gh-releases-zsync` or `zsync`): the store compares the checksum of your file with the one the publisher lists, and a newer file replaces the old one.
+- **Repository:** `pacman -S --needed --noconfirm <name>` through the root helper on Arch; `pkcon install -y <name>` on Fedora and Debian.
+- **AUR** (Arch only): the store downloads the build files, shows the AUR facts (maintainer, votes, dates), lists lines to read twice (downloads, `curl | sh`, install scripts, unusual source hosts, skipped checksums) and shows what changed since you last approved the package. The Build button stays off until you tick "I read the recipe". It then builds in a clean chroot (package `devtools`) and installs only the built file with `pacman -U`, through the root helper. The chroot lives in `~/.cache/HowlStore/chroot` and uses the repositories of your `/etc/pacman.conf`, so dependencies from `multilib` or CachyOS resolve. The first build creates it (about 1 GB, a few minutes, asks for your password); later builds only update it. A chroot keeps the build away from your files; it is not a sandbox, and the installed package runs as root. Dependencies that no repository has are looked up in the AUR (up to 8 packages in all): you review the build files of each one, they are built first in the same chroot, and they are installed as dependencies before the package itself. A dependency that is neither in the repositories nor in the AUR stops the install with its name. Build files are downloaded under `~/.cache/HowlStore/aur-build`, not `/tmp`.
+- **AppImage:** copied to `~/.local/share/HowlStore/appimages` and added to the app menu, without being run. Its name, icon, description and categories are read from inside the file. Removing it offers the settings, data and cache folders it left; only caches are ticked. Updates need the update information the publisher embeds in the file (`gh-releases-zsync` or `zsync`): the store compares the checksum of your file with the one the publisher lists, and a newer file replaces the old one. The others show “No update source” in Installed.
 - **Remove:** a dialog asks what else to delete. Caches are pre-selected; settings and data (`~/.config`, `~/.local/share`, `~/.var/app`) are not. Only folders whose name equals the app or package name are offered.
 - **Open:** Flatpaks start with `flatpak run`; other apps through their desktop file.
 
-Pacman installs can cause a partial upgrade if your repository database is newer than your system; run System Update first.
+On Arch, pacman installs can cause a partial upgrade if your repository database is newer than your system; run System Update first.
 
 ## Network
 
-The store contacts only these services: Flathub (catalogue, statistics), the Arch mirrors through `pacman`, the AUR, pkgstats and odrs.gnome.org (ratings, with the Flatpak ID of the app you open), api.github.com and the AppImage publisher's release files (AppImage updates), the news sources above, and duckduckgo.com (a short description for an installed app that no package database knows). Answers are cached in `~/.cache/HowlStore`.
+The store contacts only these services: Flathub (catalogue, statistics), the system's mirrors through `pacman` or PackageKit, appstream.debian.org (screenshots on Debian), the AUR, pkgstats and odrs.gnome.org (ratings, with the Flatpak ID of the app you open), api.github.com and the AppImage publisher's release files (AppImage updates), the news sources above, and duckduckgo.com (a short description for an installed app that no package database knows). Answers are cached in `~/.cache/HowlStore`.
 
 ## Development
 
@@ -92,13 +119,15 @@ The code is a Cargo workspace:
 - `howlstore-core`: logic that needs no user interface and touches no network: job runner and lane queue, AppImage update information and import, update and AUR build scripts, catalogue model and merging, launchers, news feeds, build-file review, leftovers.
 - `howlstore-system`: access to the system and the network: commands with a time limit, HTTP with a disk cache, the catalogue, installed apps, news, rankings, AUR services, update checks, and the activity of package operations.
 - `howlstore-app`: the window, built with [cxx-qt](https://github.com/KDAB/cxx-qt) and QML in the Plasma style (qqc2-desktop-style).
-- `packaging`: the root helper and its polkit actions.
+- `packaging`: the root helper, its polkit actions, `install-files.sh` (the file layout every package shares) and `build-package.sh` (the `.rpm` and `.deb`; `.github/workflows/release.yml` runs it for each release).
 
 Install the dependencies, then build, test and run:
 
 ```bash
-sudo pacman -S --needed rust qt6-base qt6-declarative qqc2-desktop-style breeze-icons archlinux-appstream-data expac pacman-contrib polkit git flatpak
+sudo pacman -S --needed rust qt6-base qt6-declarative qt6-imageformats qqc2-desktop-style breeze-icons archlinux-appstream-data expac pacman-contrib polkit polkit-qt6 git flatpak
 ```
+
+On Fedora: `sudo dnf install cargo gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel polkit-qt6-1-devel qt6-qtimageformats kf6-qqc2-desktop-style PackageKit appstream-data`. On Debian 13: `sudo apt install qt6-base-dev qt6-declarative-dev libpolkit-qt6-1-dev pkg-config qt6-image-formats-plugins qml6-module-org-kde-desktop packagekit-tools appstream`, and Rust from [rustup](https://rustup.rs) (Debian's is too old for the dependencies).
 
 ```bash
 cargo test
@@ -108,7 +137,7 @@ cargo test
 cargo run --release -p howlstore-app
 ```
 
-QML files are compiled into the program, so run `cargo run` again after editing them. The tests run the generated scripts and the root helper with stand-ins for pkexec, pacman, paru, flatpak, systemctl and curl, so they change nothing on the system. A build that is not installed runs the root helper from `packaging/`, and Plasma shows the generic pkexec password dialog instead of HowlStore's.
+QML files are compiled into the program, so run `cargo run` again after editing them. The tests run the generated scripts and the root helper with stand-ins for pkexec, pacman, flatpak, systemctl and curl, so they change nothing on the system. A debug build that is not installed runs the root helper from `packaging/`, and Plasma shows the generic pkexec password dialog instead of HowlStore's; a release build only uses the installed one. The 10-minute unlock works only for the installed store and keeper; a build from the source tree asks at each step.
 
 If no Flatpak catalogue is available, configure a remote and restart the store:
 
@@ -119,13 +148,14 @@ flatpak update --user --appstream
 
 Catalogue data:
 
-- Repository apps get names, icons and screenshots from `archlinux-appstream-data`. Without it, Explore shows the install command.
+- Repository apps get names, icons and screenshots from the system's AppStream catalogue (see the table above). Without it, Explore shows the install command.
 - The AUR package list downloads once a day (about 10 MB). Popularity rankings from Flathub and pkgstats refresh daily.
+- App versions are read when the window opens, after each System Update and with Refresh in Explore, which also downloads the Flatpak app lists. Pacman's lists only change with a System Update.
 - To add descriptions or icons for CachyOS and AUR apps, or to fix a wrong merge, see [metadata/README.md](metadata/README.md).
 
 Checks without a person:
 
-- `HOWLSTORE_QUIT_AFTER_MS=3000 HOWLSTORE_SCREENSHOT=/tmp/shot.png` makes the window save a picture of itself and quit. `HOWLSTORE_PREVIEW` picks a page and its states, for example `installed,expanded` (see `howlstore-app/qml/Main.qml`).
+- `HOWLSTORE_QUIT_AFTER_MS=3000 HOWLSTORE_SCREENSHOT=/tmp/shot.png` makes the window save a picture of itself and quit. `HOWLSTORE_PREVIEW` picks a page and its states, for example `installed,expanded` (see `howlstore-app/qml/Main.qml`). `password` also runs `pkexec /usr/bin/true` from the store, so its own password question shows; the check quits before anything runs.
 - `HOWLSTORE_SCRIPT=steps.txt` (with `HOWLSTORE_QUIT_AFTER_MS` as the start delay) plays input into the window, one step per line: `wait MS`, `move X Y`, `click X Y`, `wheel X Y NOTCHES`, `touchpad X Y DX DY` (a trackpad step in pixels; `touchpad X Y 0 0` lifts the fingers), `type TEXT`, `key Return|Escape|Down|Up|Tab|Backspace`, `shot PATH`, `eval JS` (prints the result).
 - Add `QT_FORCE_STDERR_LOGGING=1` to see QML warnings: without a terminal Qt writes them to the system journal. Keyboard steps need an active window; run the store inside `kwin_wayland --virtual --exit-with-session <script>` to get one.
 
@@ -139,7 +169,8 @@ Software and data:
 
 - [Flathub](https://flathub.org) and [Flatpak](https://flatpak.org): Flatpak apps, their popularity and update checks.
 - The Arch Linux and [CachyOS](https://cachyos.org) package repositories, through `pacman`; names, icons and screenshots of repository apps come from `archlinux-appstream-data`.
-- The [AUR](https://aur.archlinux.org): package list and details; built with [paru](https://github.com/Morganamilo/paru) and, for a clean chroot, `devtools`.
+- [PackageKit](https://www.freedesktop.org/software/PackageKit/): system packages on Fedora and Debian. Their app catalogues come from Fedora's `appstream-data` and Debian's [DEP-11](https://wiki.debian.org/AppStream) files.
+- The [AUR](https://aur.archlinux.org): package list and details; built in a clean chroot with `devtools`; [paru](https://github.com/Morganamilo/paru) finds updates.
 - [pkgstats](https://pkgstats.archlinux.de): popularity of repository packages.
 - [ODRS](https://odrs.gnome.org): app ratings.
 - AppImage publishers: update information and release files, read through `api.github.com`.

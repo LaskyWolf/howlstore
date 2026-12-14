@@ -69,7 +69,8 @@ pub fn chroot_pacman_conf(host_conf: &str, read_file: impl Fn(&str) -> String) -
 /// files: dependencies as dependencies, then $1.
 pub fn aur_build_script() -> &'static str {
     // makepkg.conf comes from devtools (the same file pkgctl uses). mkarchroot, arch-nspawn and makechrootpkg ask for root with sudo themselves.
-    r##"target=$1; flag=$2; root=$3; shift 3
+    // $1: the packages asked for, separated by spaces; the other built packages are AUR dependencies
+    r##"targets=" $1 "; flag=$2; root=$3; shift 3
 [ -n "$root" ] && [ -f "$root/pacman.conf" ] || { echo "No build environment folder"; exit 1; }
 if [ -f "$root/root/.arch-chroot" ]; then
   echo "==> Updating the build environment"
@@ -79,17 +80,19 @@ else
   [ -e "$root/root" ] && sudo rm -rf --one-file-system -- "$root/root"
   mkarchroot -C "$root/pacman.conf" -M /usr/share/devtools/makepkg.conf.d/x86_64.conf "$root/root" base-devel || exit
 fi
-built=(); main=
+built=(); mains=(); deps=()
 for item; do
   name=${item%%$'\t'*}; cd "${item#*$'\t'}" || exit
   extra=(); for p in "${built[@]}"; do extra+=(-I "$p"); done
   makechrootpkg -r "$root" "${extra[@]}" || exit
   found=; for f in ./*.pkg.tar.*; do case "$f" in *.sig) continue;; esac; [ "$(pacman -Qpq "$f")" = "$name" ] && found=$f; done
   [ -n "$found" ] || { echo "No built package named $name"; exit 1; }
-  main=$(realpath "$found"); [ "$name" = "$target" ] || built+=("$main")
+  file=$(realpath "$found"); built+=("$file")
+  if [[ $targets == *" $name "* ]]; then mains+=("$file"); else deps+=("$file"); fi
 done
 echo "==> Installing package"
-pkexec "$HOWLSTORE_ROOT" install-files $flag "$main" "${built[@]}"
+if [ ${#deps[@]} -gt 0 ]; then pkexec "$HOWLSTORE_ROOT" install-files $flag "${mains[@]}" --deps "${deps[@]}"
+else pkexec "$HOWLSTORE_ROOT" install-files $flag "${mains[@]}"; fi
 "##
 }
 
@@ -209,12 +212,16 @@ mod tests {
         }
 
         fn build(&self, flag: &str, items: &[String], fail: bool) -> (i32, String) {
+            self.build_targets("foo", flag, items, fail)
+        }
+
+        fn build_targets(&self, targets: &str, flag: &str, items: &[String], fail: bool) -> (i32, String) {
             let log = self.bin.path().join("log");
             let _ = fs::remove_file(&log);
             let path = format!("{}:{}", self.bin.path().display(), std::env::var("PATH").unwrap_or_default());
             let mut command = Command::new("bash");
             command
-                .args(["-c", aur_build_script(), "x", "foo", flag, &self.chroot])
+                .args(["-c", aur_build_script(), "x", targets, flag, &self.chroot])
                 .args(items)
                 .env("PATH", path)
                 .env("LOG", &log)
@@ -256,9 +263,16 @@ mod tests {
         assert!(code == 0 && at(&log, "makechrootpkg dep") < at(&log, "makechrootpkg foo"));
         assert!(log.contains(&format!("makechrootpkg foo -r {chroot} -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
         assert!(!log.contains(&format!("makechrootpkg dep -r {chroot} -I")));
-        assert!(
-            log.contains(&format!("pkexec howlstore-root install-files --needed {work}/foo/foo-1-1-x86_64.pkg.tar.zst {work}/dep/dep-1-1-x86_64.pkg.tar.zst"))
-        );
+        assert!(log.contains(&format!(
+            "pkexec howlstore-root install-files --needed {work}/foo/foo-1-1-x86_64.pkg.tar.zst --deps {work}/dep/dep-1-1-x86_64.pkg.tar.zst"
+        )));
+
+        // Updates: every package asked for is installed as itself, and one that needs another sees it in its build
+        let (code, log) = s.build_targets("foo dep", "--needed", &[dep.clone(), foo.clone()], false);
+        assert!(code == 0 && log.contains(&format!("makechrootpkg foo -r {chroot} -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
+        assert!(log.contains(&format!(
+            "pkexec howlstore-root install-files --needed {work}/dep/dep-1-1-x86_64.pkg.tar.zst {work}/foo/foo-1-1-x86_64.pkg.tar.zst\n"
+        )));
 
         // A failed build installs nothing and stops the rest
         let (code, log) = s.build("--needed", &[dep, foo], true);

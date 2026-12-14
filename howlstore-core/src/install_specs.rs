@@ -2,6 +2,7 @@
 //! chooser, the description without packaging disclaimers, and Flatpak permissions.
 
 use crate::catalog::{CatalogApp, Package, Source};
+use crate::distro::Manager;
 use crate::jobs::{root_args, JobSpec};
 use crate::news::plain_description;
 use crate::packages::valid_package_name;
@@ -39,7 +40,14 @@ pub fn choose_package<'a>(packages: &'a [Package], label: &str) -> Option<&'a Pa
 /// Lane and job that install (or reinstall) `package`. AUR packages are built after a review of their build files, so they
 /// have no job here. `system_remotes`: the Flatpak remotes of the system installation; an origin that is not one of them (some
 /// catalogues name the origin "flatpak") installs from flathub.
-pub fn install_job(name: &str, package: &Package, again: bool, system_remotes: &[String]) -> Result<(&'static str, JobSpec), String> {
+/// A PackageKit operation on one package. pkcon asks for the password itself; its exit code 5 ("nothing to do", e.g.
+/// already installed) counts as success.
+fn packagekit_job(title: String, pkcon_args: &[&str], package: &str) -> JobSpec {
+    let script = format!("pkcon {} --plain -- \"$1\"; code=$?; [ $code -eq 0 ] || [ $code -eq 5 ]", pkcon_args.join(" "));
+    JobSpec { title, program: "bash".into(), args: vec!["-c".into(), script, "howl-store-packagekit".into(), package.into()], ..Default::default() }
+}
+
+pub fn install_job(name: &str, package: &Package, again: bool, system_remotes: &[String], manager: Manager) -> Result<(&'static str, JobSpec), String> {
     if !usable(package) {
         return Err(format!("{name} has no package that can be installed here."));
     }
@@ -52,6 +60,10 @@ pub fn install_job(name: &str, package: &Package, again: bool, system_remotes: &
             let args = args(&["install", "--system", "-y", "--noninteractive", reinstall, remote, &package.name]);
             Ok(("flatpak", JobSpec { title, program: "flatpak".into(), args, ..Default::default() }))
         }
+        Source::Repo if manager == Manager::PackageKit => {
+            let flags: &[&str] = if again { &["install", "-y", "--allow-reinstall"] } else { &["install", "-y"] };
+            Ok(("pacman", packagekit_job(title, flags, &package.name)))
+        }
         Source::Repo => {
             let reinstall = if again { "--reinstall" } else { "" };
             Ok(("pacman", JobSpec { title, program: "pkexec".into(), args: root_args(&["install", reinstall, &package.name]), ..Default::default() }))
@@ -61,7 +73,7 @@ pub fn install_job(name: &str, package: &Package, again: bool, system_remotes: &
 }
 
 /// Lane and job that remove `package`. `remove_unused`: also the Flatpak runtimes, or the dependencies, nothing else needs.
-pub fn remove_job(name: &str, package: &Package, remove_unused: bool) -> Result<(&'static str, JobSpec), String> {
+pub fn remove_job(name: &str, package: &Package, remove_unused: bool, manager: Manager) -> Result<(&'static str, JobSpec), String> {
     if !usable(package) {
         return Err(format!("{name} has no package that can be removed here."));
     }
@@ -74,6 +86,10 @@ pub fn remove_job(name: &str, package: &Package, remove_unused: bool) -> Result<
         };
         let args = ["-c", script, "howl-store-remove", &package.name].map(String::from).to_vec();
         return Ok(("flatpak", JobSpec { title, program: "bash".into(), args, ..Default::default() }));
+    }
+    if manager == Manager::PackageKit {
+        let flags: &[&str] = if remove_unused { &["remove", "-y", "--autoremove"] } else { &["remove", "-y"] };
+        return Ok(("pacman", packagekit_job(title, flags, &package.name)));
     }
     let args = root_args(&["remove", if remove_unused { "--unused" } else { "" }, &package.name]);
     Ok(("pacman", JobSpec { title, program: "pkexec".into(), args, ..Default::default() }))
@@ -176,31 +192,36 @@ mod tests {
     fn install_jobs() {
         let list = packages();
         let remotes = vec!["flathub".to_string()];
-        let (lane, job) = install_job("Krita", &list[2], false, &remotes).unwrap();
+        let (lane, job) = install_job("Krita", &list[2], false, &remotes, Manager::Pacman).unwrap();
         assert_eq!((lane, job.title.as_str(), job.program.to_str().unwrap()), ("pacman", "Install Krita", "pkexec"));
         assert_eq!(job.args[1..], ["install", "krita"]);
-        assert_eq!(install_job("Krita", &list[2], true, &remotes).unwrap().1.args[1..], ["install", "--reinstall", "krita"]);
-        let (lane, job) = install_job("Krita", &list[1], false, &remotes).unwrap();
+        assert_eq!(install_job("Krita", &list[2], true, &remotes, Manager::Pacman).unwrap().1.args[1..], ["install", "--reinstall", "krita"]);
+        let (lane, job) = install_job("Krita", &list[1], false, &remotes, Manager::Pacman).unwrap();
         assert_eq!((lane, job.program.to_str().unwrap()), ("flatpak", "flatpak"));
         assert_eq!(job.args, ["install", "--system", "-y", "--noninteractive", "flathub", "org.kde.krita"]);
         let odd_origin = Package::new(Source::Flatpak, "org.kde.krita", "flatpak", "");
-        let job = install_job("Krita", &odd_origin, true, &remotes).unwrap().1;
+        let job = install_job("Krita", &odd_origin, true, &remotes, Manager::Pacman).unwrap().1;
         assert_eq!((job.title.as_str(), job.args[4].as_str(), job.args[5].as_str()), ("Reinstall Krita", "--reinstall", "flathub"));
-        assert!(install_job("Krita", &list[0], false, &remotes).is_err());
-        assert!(install_job("X", &Package::new(Source::Repo, "-rf", "extra", ""), false, &remotes).is_err());
+        assert!(install_job("Krita", &list[0], false, &remotes, Manager::Pacman).is_err());
+        assert!(install_job("X", &Package::new(Source::Repo, "-rf", "extra", ""), false, &remotes, Manager::Pacman).is_err());
     }
 
     #[test]
     fn remove_jobs() {
         let list = packages();
-        let (lane, job) = remove_job("Krita", &list[2], true).unwrap();
+        let (lane, job) = remove_job("Krita", &list[2], true, Manager::Pacman).unwrap();
         assert_eq!((lane, job.title.as_str()), ("pacman", "Remove Krita"));
         assert_eq!(job.args[1..], ["remove", "--unused", "krita"]);
-        assert_eq!(remove_job("Krita", &list[0], false).unwrap().1.args[1..], ["remove", "krita-git"]);
-        let (lane, job) = remove_job("Krita", &list[1], true).unwrap();
+        assert_eq!(remove_job("Krita", &list[0], false, Manager::Pacman).unwrap().1.args[1..], ["remove", "krita-git"]);
+        let (lane, job) = remove_job("Krita", &list[1], true, Manager::Pacman).unwrap();
         assert_eq!((lane, job.program.to_str().unwrap(), job.args[3].as_str()), ("flatpak", "bash", "org.kde.krita"));
         assert!(job.args[1].ends_with("--unused"));
-        assert!(!remove_job("Krita", &list[1], false).unwrap().1.args[1].contains("--unused"));
+        assert!(!remove_job("Krita", &list[1], false, Manager::Pacman).unwrap().1.args[1].contains("--unused"));
+        // PackageKit: pkcon with the name as an argument, never inside the script
+        let (lane, job) = install_job("Krita", &list[2], false, &[], Manager::PackageKit).unwrap();
+        assert_eq!((lane, job.program.to_str().unwrap(), job.args[3].as_str()), ("pacman", "bash", "krita"));
+        assert!(job.args[1].starts_with("pkcon install -y --plain -- \"$1\"") && job.args[1].contains("$code -eq 5"));
+        assert!(remove_job("Krita", &list[2], true, Manager::PackageKit).unwrap().1.args[1].contains("pkcon remove -y --autoremove"));
     }
 
     #[test]

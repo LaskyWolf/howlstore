@@ -1,4 +1,5 @@
 import QtQuick
+import org.howlstore.app
 import QtQuick.Controls
 import QtQuick.Layouts
 
@@ -16,6 +17,37 @@ Item {
     readonly property var groups: ["Apps", "System packages"].map(g => ({ title: g, rows: rows.filter(r => r.group === g) })).filter(g => g.rows.length > 0)
     readonly property var installedIds: new Set(JSON.parse(store.installed).map(a => a.id))
     readonly property bool pending: updates.systemCount > 0
+    readonly property var installedApps: JSON.parse(store.installed)
+    property string planning: ""  // The Arch package whose update is being worked out
+
+    // The installed app of an update row; the AUR rows are "AUR / local" there
+    function installedApp(row) {
+        const source = row.source === "AUR" ? "AUR / local" : row.source
+        return installedApps.find(a => a.id === row.id && a.source === source)
+    }
+    // Same as Installed: the catalogue page, or what the system knows about an app the catalogue does not list
+    function openApp(app) {
+        const key = window.catalog.installedKey(app.id, app.source)
+        if (key !== "") window.openDetails(key, app.source === "Flatpak" ? "Flatpak · " + app.remote : "")
+        else window.openDetails("installed:" + app.id, app.source === "Other" ? "" : app.source)
+    }
+    Connections {
+        target: page.updates
+        function onArchUpdatePlanned(id, text) {
+            page.planning = ""
+            const plan = JSON.parse(text)
+            if (plan.error) { page.window.dialogs.warning("Cannot update " + id, plan.error); return }
+            const others = plan.packages.slice(1)
+            if (others.length > 0) {
+                const shown = others.slice(0, 15).join(", ") + (others.length > 15 ? " and " + (others.length - 15) + " more" : "")
+                const question = id + " can only update together with " + others.length + " more package" + (others.length === 1 ? "" : "s") + ":\n\n"
+                    + shown + "\n\nThey use what this update changes and were rebuilt for its new versions. Arch packages are made to update "
+                    + "together: updating only part of them can stop programs from starting.\n\nUpdate all " + plan.packages.length + "?"
+                if (!page.window.dialogs.question("Update " + id, question)) return
+            }
+            page.window.queueJob(plan.job.lane, plan.job)
+        }
+    }
 
     // Screenshots with sample results: "updates,available" and the like; "updates,confirm" opens
     // the System Update confirmation.
@@ -41,8 +73,10 @@ Item {
         onAccepted: (aur, devel) => {
             if (aurCount > 0 && hasParu) page.window.settings.setValue("updateAur", aur)
             if (hasParu) page.window.settings.setValue("updateDevel", devel)
-            const op = JSON.parse(page.updates.systemUpdateJob(aur, devel))
+            const op = JSON.parse(page.updates.systemUpdateJob())
             page.window.queueJob(op.lane, op)
+            // AUR updates are reviewed one by one meanwhile; their build waits in the queue until the system is updated
+            if (aur || devel) page.window.aurReview.startUpdates(JSON.stringify(aur ? page.rows.filter(r => r.source === "AUR").map(r => r.id) : []), devel)
         }
     }
 
@@ -114,14 +148,32 @@ Item {
                             spacing: 4
                             Repeater {
                                 model: group.modelData.rows
-                                RowLayout {
+                                // Opens the app's page, as a row of Installed does, when the app is installed
+                                AbstractButton {
                                     id: row
                                     required property var modelData
                                     readonly property bool own: modelData.source === "Flatpak" || modelData.source === "AppImage"
-                                    spacing: 12
+                                    readonly property var app: page.installedApp(modelData)
+                                    // Not `enabled`: that would also grey out the Update button
+                                    readonly property bool opens: app !== undefined
+                                    hoverEnabled: opens
+                                    focusPolicy: opens ? Qt.StrongFocus : Qt.NoFocus
                                     Layout.fillWidth: true
-                                    Layout.topMargin: 6
-                                    Layout.bottomMargin: 6
+                                    implicitHeight: Math.max(56, content.implicitHeight)
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    Accessible.name: modelData.name
+                                    onClicked: if (opens) page.openApp(app)
+                                    Keys.onReturnPressed: clicked()
+                                    Keys.onEnterPressed: clicked()
+                                    HoverHandler { enabled: row.opens; cursorShape: Qt.PointingHandCursor }
+                                    background: Rectangle {
+                                        radius: 8
+                                        color: row.activeFocus ? row.palette.midlight : row.hovered ? row.palette.button : "transparent"
+                                    }
+                                    contentItem: RowLayout {
+                                    id: content
+                                    spacing: 12
                                     AppIcon {
                                         // An AppImage the installed list does not know shows the package icon
                                         icon: row.modelData.source === "AppImage" && !page.installedIds.has(row.modelData.id) ? "package-x-generic" : row.modelData.icon
@@ -143,20 +195,28 @@ Item {
                                         }
                                     }
                                     Button {
+                                        readonly property bool checking: page.planning === row.modelData.id && row.modelData.source === "Arch"
                                         visible: row.modelData.action !== "none"
-                                        enabled: row.modelData.action === "update"
-                                        text: "Update"
+                                        enabled: row.modelData.action === "update" && page.planning === ""
+                                        text: checking ? "Checking…" : "Update"
                                         icon.name: "system-software-update"
                                         Layout.minimumHeight: 34
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                        ToolTip.visible: hovered && !enabled
-                                        ToolTip.text: "This package updates with System Update, because Arch does not support updating one package alone."
+                                        ToolTip.visible: hovered && row.modelData.action === "system"
+                                        ToolTip.text: SystemInfo.arch ? "AUR packages update with System Update, where each recipe is reviewed before it is built."
+                                            : "System packages update together with System Update."
                                         onClicked: {
+                                            if (row.modelData.source === "Arch") {
+                                                page.planning = row.modelData.id
+                                                page.updates.planArchUpdate(row.modelData.id)
+                                                return
+                                            }
                                             const op = page.updates.updateOneJob(row.modelData.id, row.modelData.source)
                                             if (op !== "") page.window.queueJob(JSON.parse(op).lane, JSON.parse(op))
                                         }
                                     }
                                     SourceBadge { source: row.modelData.source; Layout.preferredWidth: 28; Layout.preferredHeight: 28 }
+                                    }
                                 }
                             }
                         }
@@ -192,6 +252,7 @@ Item {
                     required property var modelData
                     required property int index
                     enabled: index === 0 || !page.updates.loading
+                    visible: index !== 0 || SystemInfo.arch  // Orphan packages are a pacman idea
                     Layout.preferredWidth: 38
                     Layout.preferredHeight: 38
                     Accessible.name: modelData[1]
@@ -230,7 +291,8 @@ Item {
             focusPolicy: Qt.StrongFocus
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             ToolTip.visible: hovered
-            ToolTip.text: "Update the system, AUR packages, Flatpak apps and AppImages in one run, then list orphan packages"
+            ToolTip.text: SystemInfo.arch ? "Update the system, AUR packages, Flatpak apps and AppImages in one run, then list orphan packages"
+                : "Update the system, Flatpak apps and AppImages in one run"
             onClicked: page.confirmUpdate()
             contentItem: Item {
                 Row {

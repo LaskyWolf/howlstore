@@ -2,8 +2,8 @@
 //! The network layer fetches each [`NEWS_SOURCES`] entry and hands the bytes to [`parse_feed`] or [`parse_cachy_blog`].
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone};
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -58,9 +58,6 @@ pub const NEWS_SOURCES: &[NewsSource] = &[
 
 /// Only the newest items of each source are kept, so one busy site cannot fill the page.
 pub const NEWS_PER_SOURCE: usize = 12;
-
-/// The topics in the order the filter shows them.
-pub const NEWS_TOPIC_NAMES: [&str; 6] = ["Security", "Gaming", "Desktop", "Hardware", "Apps", "Linux"];
 
 /// Collapses every run of whitespace to one space and trims the ends, like `QString::simplified`.
 fn simplified(text: &str) -> String {
@@ -227,7 +224,8 @@ fn element_text(reader: &mut Reader<&[u8]>, empty: bool) -> Option<String> {
     }
     loop {
         match reader.read_event().ok()? {
-            Event::Text(t) => text += &t.unescape().ok()?,
+            Event::Text(t) => text += &t.decode().ok()?,
+            Event::GeneralRef(r) => text += &entity(&r)?,
             Event::CData(c) => text += &reader.decoder().decode(&c).ok()?,
             Event::Comment(_) | Event::PI(_) => {}
             Event::End(_) => return Some(text),
@@ -236,13 +234,18 @@ fn element_text(reader: &mut Reader<&[u8]>, empty: bool) -> Option<String> {
     }
 }
 
+/// The character an entity such as `&amp;` or `&#233;` stands for; `None` for an unknown entity.
+pub fn entity(reference: &BytesRef) -> Option<String> {
+    quick_xml::escape::unescape(&format!("&{};", reference.decode().ok()?)).ok().map(|c| c.into_owned())
+}
+
 /// Every attribute must be well formed, as Qt's reader checks them all.
 fn attributes_ok(element: &BytesStart) -> bool {
-    element.attributes().all(|a| a.is_ok_and(|a| a.unescape_value().is_ok()))
+    element.attributes().all(|a| a.is_ok_and(|a| a.normalized_value(XmlVersion::Implicit1_0).is_ok()))
 }
 
 fn attribute(element: &BytesStart, name: &str) -> String {
-    element.try_get_attribute(name).ok().flatten().and_then(|a| a.unescape_value().ok()).map(|v| v.into_owned()).unwrap_or_default()
+    element.try_get_attribute(name).ok().flatten().and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok()).map(|v| v.into_owned()).unwrap_or_default()
 }
 
 /// The summary as plain text of at most 220 UTF-16 units (Qt's string length), cut with an ellipsis.
@@ -275,7 +278,8 @@ pub fn parse_feed(xml: &[u8], source: &str, important: bool) -> Vec<NewsItem> {
                 items.extend(finish(std::mem::take(&mut item), &tags));
                 continue;
             }
-            Ok(Event::Text(t)) if t.unescape().is_err() => break,
+            Ok(Event::Text(t)) if t.decode().is_err() => break,
+            Ok(Event::GeneralRef(r)) if entity(&r).is_none() => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => continue,
         };
@@ -339,7 +343,7 @@ fn finish(mut item: NewsItem, tags: &[String]) -> Option<NewsItem> {
         item.title = if first.chars().count() > 100 { format!("{}…", first.chars().take(99).collect::<String>().trim_end()) } else { first.to_string() };
     }
     item.topics = news_topics(&item.source, &item.title, &item.summary, tags);
-    (!item.title.is_empty() && item.url.starts_with("http")).then_some(item)
+    (!item.title.is_empty() && (item.url.starts_with("https://") || item.url.starts_with("http://"))).then_some(item)
 }
 
 /// Posts on the CachyOS blog page, which has no feed: each is `<time>date</time> … <h2><a href="/blog/slug">Title</a></h2> … <p>Summary</p>`.

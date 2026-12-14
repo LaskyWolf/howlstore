@@ -8,6 +8,7 @@ import org.howlstore.app
 // time. App details are a page of their own; Back, Alt+Left and the mouse's back button return to where they were opened.
 ApplicationWindow {
     id: root
+    FocusColours { window: root }
     title: "HowlStore"
     width: 1180
     height: 850
@@ -59,7 +60,7 @@ ApplicationWindow {
     Connections {
         target: store
         function onInstalledLoadingChanged() {
-            if (!store.installedLoading && !updates.checked && !updates.loading) updates.check(store.installed)
+            if (!store.installedLoading && !updates.checked && !updates.loading) updates.load(store.installed)  // The tray's list when it is still true
         }
         function onInstalledChanged() { catalog.setInstalled(store.installed) }
     }
@@ -78,7 +79,7 @@ ApplicationWindow {
 
     // ── Operations ──
     readonly property var activity: JSON.parse(store.activity)
-    readonly property bool operationsActive: activity.some(a => a.state === "running" || a.state === "waiting")
+    readonly property bool operationsActive: activity.some(a => ["running", "waiting", "password"].includes(a.state))
     property int lastResult: 0      // Last operation's result until Activity is opened: 0 none, 1 succeeded, 2 failed
     property bool jobFailed: false  // A failure nobody has looked at
 
@@ -95,8 +96,9 @@ ApplicationWindow {
         aurReview.start(name, title || name, reinstall === true)
     }
 
-    // Jobs write their output to files; read them a few times a second while anything is queued or running
-    Timer { interval: 300; repeat: true; running: store.busy; onTriggered: store.tick() }
+    // Jobs write their output to files; read them a few times a second while anything is queued or running, and follow
+    // the unlock while it lasts
+    Timer { interval: 300; repeat: true; running: store.busy || store.unlockedUntil > 0; onTriggered: store.tick() }
 
     // One details window per operation. Only an operation that starts while no other runs opens its window by itself;
     // the others are followed in Activity.
@@ -123,12 +125,14 @@ ApplicationWindow {
         window.show(); window.raise(); window.requestActivate()
     }
     onActivityChanged: {
-        const running = activity.filter(a => a.state === "running")
+        const running = activity.filter(a => a.state === "running" || a.state === "password")
         for (const job of activity) {
             if (jobWindows[job.id]) jobWindows[job.id].job = job
-            if (job.state === "running" && !seenRunning[job.id]) {
+            if ((job.state === "running" || job.state === "password") && !seenRunning[job.id]) {
                 seenRunning[job.id] = true
-                if (running.length === 1) showJob(job.id)
+                // Later: the window that queued it (Remove) claims it in jobWindows once queueJob returns
+                const id = job.id
+                if (running.length === 1) Qt.callLater(() => showJob(id))
             }
         }
     }
@@ -140,12 +144,43 @@ ApplicationWindow {
             store.loadInstalled()
             const job = root.activity.find(a => a.id === id)
             if (code === 0 && job && job.title === "System Update") Qt.callLater(store.checkReboot)
+            if (job && job.title === "System Update") catalog.load()  // Also when a part failed: the others brought new lists
             catalog.jobEnded(id, code)  // Removals delete the leftover files chosen for them once they end well
         }
         function onRebootAsked() { if (dialogs.question("Restart now?", "Save your work first. The computer restarts right away.")) store.reboot() }
         function onRebootNeeded() { dialogs.information("Restart to finish the update", "A new kernel was installed. Restart when you are ready.") }
     }
     Timer { interval: 3000; running: true; onTriggered: store.checkReboot() }
+
+    // HowlStore's own password agent asks: bring up the window of the operation that waits for the password. A request
+    // with no such operation gets a small window of its own.
+    readonly property var rootAgentObject: typeof rootAgent !== "undefined" ? rootAgent : null
+    Connections {
+        target: root.rootAgentObject
+        function onChanged() {
+            if (!root.rootAgentObject.active) { gateWindow.close(); return }
+            const job = root.activity.find(a => a.state === "password")
+            if (job) root.showJob(job.id)
+            else if (!gateWindow.visible) { gateWindow.show(); gateWindow.raise(); gateWindow.requestActivate() }
+        }
+    }
+    Window {
+        id: gateWindow
+        transientParent: root
+        title: "HowlStore"
+        flags: Qt.Dialog
+        color: palette.window
+        width: 440
+        readonly property int fitHeight: lonePrompt.implicitHeight + 32
+        height: fitHeight
+        minimumWidth: width
+        maximumWidth: width
+        minimumHeight: fitHeight
+        maximumHeight: fitHeight
+        FocusColours { window: gateWindow }
+        onClosing: if (root.rootAgentObject?.active) root.rootAgentObject.cancel()
+        GatePrompt { id: lonePrompt; x: 16; y: 16; width: parent.width - 32 }
+    }
 
     ActivityWindow {
         id: activityWindow
@@ -176,13 +211,19 @@ ApplicationWindow {
     }
     function handleRequest() {
         if (pendingRequest === "") return
+        if (pendingRequest === "howlstore:updates") { pendingRequest = ""; selectPage(2); return }  // howl-store --updates
         const answer = JSON.parse(catalog.openRequest(pendingRequest))
         if (answer.wait) { selectPage(0); return }  // Again when the catalogue is ready
         pendingRequest = ""
         if (answer.key) openDetails(answer.key)
         else if (answer.search) { selectPage(0); explorePage.showSearch(answer.search) }
-        else if (answer.file && dialogs.question("Install " + answer.name, answer.name + " is not in the catalogue. Install it from this file with Flatpak?\n\n" + answer.file)) {
-            // Installing a file needs an administrator, so one pkexec session installs it
+        else if (answer.file && dialogs.question("Install " + answer.name, answer.name + " is not in the catalogue. Install it from this file with Flatpak, for every user?\n\n"
+                + "File: " + answer.file
+                + (answer.source ? "\nApp source: " + answer.source : "")
+                + (answer.runtimeSource ? "\nRuntime source: " + answer.runtimeSource : "")
+                + (answer.source ? "\n\nOnly continue if you trust these sources: they are added to the system and its updates come from them." : ""))) {
+            // Installing a file needs an administrator, so one pkexec session installs it. Other programs can send this
+            // request, so it has no rootSteps: the unlocked helper never serves it and polkit always asks
             queueJob("flatpak", {
                 title: "Install " + answer.name,
                 program: "bash",
@@ -206,7 +247,7 @@ ApplicationWindow {
         const entry = history[historyIndex]
         if (entry.page === 4) {
             if (fresh || detailsPage.appKey !== entry.key || detailsPage.platform !== entry.platform) detailsPage.showApp(entry.key, entry.platform ?? "")
-            detailsPage.backLabel = entry.section === 1 ? "Installed" : "Explore"
+            detailsPage.backLabel = ["Explore", "Installed", "Updates", "News"][entry.section] ?? "Explore"
         }
         navigation.section = entry.section
         pages.currentIndex = entry.page
@@ -232,6 +273,18 @@ ApplicationWindow {
         const enteringInstalled = page === 1 && pages.currentIndex !== 1
         if (pages.currentIndex !== page) pushHistory({ page: page, section: page, scroll: 0 })
         if (enteringInstalled) store.loadInstalled()
+    }
+    // Glides page `page` back to its top, at KDE's animation speed; with animations off it jumps
+    NumberAnimation { id: toTop; property: "contentY"; easing.type: Easing.OutCubic }
+    function scrollToTop(page) {
+        const flick = pageItems[page].flickable
+        const motion = catalog.animationFactor()
+        toTop.stop()
+        if (motion === 0) { flick.contentY = flick.originY; return }
+        toTop.target = flick
+        toTop.to = flick.originY
+        toTop.duration = 300 * motion
+        toTop.start()
     }
     /// Shows app `key` of the catalogue; `platform` picks one of its sources.
     function openDetails(key, platform) {
@@ -303,13 +356,23 @@ ApplicationWindow {
                             glyph: modelData[1]
                             checked: navigation.section === index
                             // Every activation switches the page, also on the entry already selected
-                            onClicked: { checked = Qt.binding(() => navigation.section === index); root.selectPage(index) }
+                            onClicked: {
+                                checked = Qt.binding(() => navigation.section === index)
+                                if (pages.currentIndex === index) root.scrollToTop(index)  // A second click on the open page
+                                root.selectPage(index)
+                            }
                             badge: index === 2 ? updates.count : index === 3 ? root.unreadNews : 0
                             badgeColor: index === 2 && updates.systemCount > 0 ? "#da4453" : root.palette.highlight
                         }
                     }
                 }
                 Item { Layout.fillHeight: true }
+                KeyChip {
+                    Layout.fillWidth: true
+                    compact: settings.compactSidebar
+                    until: store.unlockedUntil
+                    onLockNow: store.lock()
+                }
                 ActivityButton {
                     Layout.fillWidth: true
                     compact: settings.compactSidebar

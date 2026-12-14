@@ -9,6 +9,7 @@ import QtCore
 // ticked choices (one bool each) and the chosen leftover paths. Whoever queues the removal then calls follow(id).
 Window {
     id: window
+    FocusColours { window: window }
     Shortcut { sequences: [StandardKey.Cancel]; onActivated: window.close() }  // Escape, as a QDialog
     property var store
     property var registry           // The main window: its jobWindows lists the window that follows each operation
@@ -16,6 +17,7 @@ Window {
     property string icon: ""
     property var choices: []
     property var leftovers: []
+    property string note: ""       // What the removal does to the app's file, above the choices
     signal accepted(var options, var paths)
 
     property int jobId: 0
@@ -27,7 +29,6 @@ Window {
 
     title: "Remove " + appName
     flags: Qt.Dialog
-    modality: confirming ? Qt.WindowModal : Qt.NonModal
     color: palette.window
     width: 440
     readonly property int fitHeight: layout.implicitHeight + 28
@@ -96,11 +97,15 @@ Window {
                 progress: jobState.progress
                 ok: jobState.ok
                 failed: jobState.failed
+                gated: jobState.password
+                shy: gate.shy
+                keyed: (window.store?.unlockedUntil ?? 0) > 0
                 heading: window.confirming ? "Remove " + window.appName + "?"
                     : jobState.ok ? window.appName + " removed" : jobState.failed ? window.appName + " is still installed" : "Removing " + window.appName
                 subheading: window.confirming ? "" : jobState.failed ? "It did not finish. Open the details to see why."
                     : jobState.ok ? "Removed from this computer" : jobState.line
                 hint: window.confirming ? "Or focus the box and press Enter"
+                    : jobState.password ? (gate.asking ? "Waiting at the fence for your password" : "Asking for your password…")
                     : jobState.ok ? "Settings and data stay unless you ticked them"
                     : jobState.failed ? "Stopped at " + jobState.steps[jobState.step]
                     : jobState.line === "" ? "Starting…" : Math.round(jobState.progress * 100) + "%"
@@ -121,6 +126,13 @@ Window {
                 id: choicesColumn
                 width: parent.width
                 spacing: 6
+                Label {
+                    visible: text !== ""
+                    text: window.note
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
                 Repeater {
                     id: options
                     model: window.choices
@@ -148,6 +160,11 @@ Window {
             }
         }
 
+        GatePrompt {
+            id: gate
+            visible: jobState.password && asking
+            Layout.fillWidth: true
+        }
         RowLayout {
             ToolButton {
                 id: details

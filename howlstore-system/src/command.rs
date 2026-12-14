@@ -22,8 +22,6 @@ impl Output {
     }
 }
 
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-
 pub fn run(program: &str, args: &[&str], timeout: Duration) -> Output {
     let child = Command::new(program).args(args).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
@@ -62,6 +60,8 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
     #[test]
     fn output_code_and_locale() {

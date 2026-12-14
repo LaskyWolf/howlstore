@@ -4,7 +4,7 @@
 
 ## Platform
 
-Native Linux desktop, initially CachyOS on KDE Plasma.
+Native Linux desktop on KDE Plasma: Arch Linux and CachyOS first, Fedora and Debian through PackageKit. The store reads /etc/os-release at start; pacman-only features (AUR, orphan packages, service restarts, news in the update confirmation) stay hidden elsewhere.
 
 ## Stack
 
@@ -12,7 +12,7 @@ Rust with cxx-qt and a Qt 6 Quick interface in the Plasma style (qqc2-desktop-st
 
 ## Users
 
-A CachyOS desktop user who wants graphical software discovery and maintenance on their own computer.
+A desktop Linux user, most often on CachyOS, who wants graphical software discovery and maintenance on their own computer.
 
 ## Product Purpose
 
@@ -20,11 +20,11 @@ Discover software, inspect app details, and manage installed software within one
 
 ## Current State
 
-Explore shows the real catalogue: Flathub, every pacman repository including CachyOS, and the AUR. The same app from several sources is one entry with a source menu. Search, categories, featured apps and suggestion sections use this catalogue and daily popularity rankings from Flathub and pkgstats. App details show the publisher description, screenshots, latest release, add-ons, links, ratings, and permissions of installed Flatpaks. Install, Reinstall and Remove run the real package manager; AUR builds require a review and run in a clean chroot.
+Explore shows the real catalogue: Flathub, every repository of the system (pacman including CachyOS, or the dnf and apt repositories through PackageKit), and on Arch the AUR. The same app from several sources is one entry with a source menu. Search, categories, featured apps and suggestion sections use this catalogue and daily popularity rankings from Flathub and pkgstats. App details show the publisher description, screenshots, latest release, add-ons, links, ratings, and permissions of installed Flatpaks. Install, Reinstall and Remove run the real package manager; AUR builds require a review and run in a clean chroot.
 
-Installed lists the apps in the application menu like the Start menu, with the source of each (Flatpak, Arch, AUR / local, AppImage, Other). Add AppImage and Add Flatpak accept files by click or drop and use the normal install window.
+Installed lists the apps in the application menu like the Start menu, with the source of each (Flatpak, the system's packages, AUR / local, AppImage, Other). Add AppImage and Add Flatpak accept files by click or drop and use the normal install window.
 
-Updates checks Arch, AUR, Flatpak and AppImage updates at start and on demand. System Update updates everything in one run: a full pacman upgrade, then the AUR, Flatpak and AppImages, then cache cleanup and a list of services to restart. The run continues if the store closes or crashes, and the store restarts itself only when an upgrade replaced a file it is running from. A failed system upgrade stops the run. A new kernel triggers a desktop notification that offers to restart.
+Updates checks system, AUR, Flatpak and AppImage updates at start and on demand. System Update updates everything in one run: a full system upgrade (pacman, or PackageKit), then the AUR, Flatpak and AppImages, then on Arch cache cleanup and a list of services to restart. The run continues if the store closes or crashes, and the store restarts itself only when an upgrade replaced a file it is running from. A failed system upgrade stops the run. A new kernel triggers a desktop notification that offers to restart.
 
 News shows Arch Linux, CachyOS, Linux kernel, KDE, LWN.net, 9to5Linux and Phoronix items in two columns; unread Arch Linux and CachyOS items badge the sidebar.
 

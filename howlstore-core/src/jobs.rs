@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,13 +122,20 @@ pub struct JobSpec {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
+    /// The root helper steps this job will ask for. Only these can run through the unlocked helper; a job without any
+    /// asks with pkexec at each step.
+    pub root_steps: Vec<crate::keeper::Allow>,
 }
 
-/// The store's root helper, run with pkexec. Installed, polkit gives its password dialog the store's own messages; a build
-/// that is not installed uses the copy in the source tree, and Plasma shows its generic pkexec prompt.
+/// The store's root helper, run with pkexec. Installed, polkit gives its password dialog the store's own messages. A debug
+/// build that is not installed uses the copy in the source tree, and Plasma shows its generic pkexec prompt; a release build
+/// never does, since that copy may be writable by the user.
+#[cfg(test)]
+pub(crate) const SOURCE_HELPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../packaging/howlstore-root");
+
 pub fn root_helper() -> String {
     const INSTALLED: &str = "/usr/lib/howlstore/howlstore-root";
-    if Path::new(INSTALLED).is_file() {
+    if Path::new(INSTALLED).is_file() || !cfg!(debug_assertions) {
         INSTALLED.into()
     } else {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../packaging/howlstore-root").into()
@@ -147,18 +154,21 @@ pub fn launch_job(dir: &Path, spec: &JobSpec) -> Result<(), String> {
     let meta = serde_json::to_vec(&Meta { title: spec.title.clone(), steps: spec.steps.clone() }).expect("plain strings");
     let temporary = dir.join("job.json.tmp");
     fs::write(&temporary, meta).and_then(|_| fs::rename(&temporary, dir.join("job.json"))).map_err(|_| format!("Cannot write in {}", dir.display()))?;
-    let mut runner = Command::new("setsid");
-    runner.arg("-f").args(["bash", "-c", runner_script(), "howl-store-job"]).arg(dir).arg(&spec.program).args(&spec.args);
+    // By absolute path: the job's PATH is only searched for the job's own program
+    let mut runner = Command::new("/usr/bin/setsid");
+    runner.args(["/usr/bin/bash", "-c", runner_script(), "howl-store-job"]).arg(dir).arg(&spec.program).args(&spec.args);
     runner.env("HOWLSTORE_ROOT", root_helper()).envs(spec.env.iter().map(|(k, v)| (k, v)));
+    runner.env_remove("BASH_ENV").env_remove("ENV"); // Files bash would read before the runner script
+    runner.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(cwd) = &spec.cwd {
         runner.current_dir(cwd);
     }
-    // setsid -f forks the runner into its own session and exits at once, so waiting here does not wait for the job.
-    match runner.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => {
-            clear_job(dir);
-            Err(format!("setsid ended with {status}"))
+    // The runner gets its own session but stays a child of the store: the unlocked root helper serves only the
+    // store's descendants. If the store quits first, the runner carries on under init.
+    match runner.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+            Ok(())
         }
         Err(e) => {
             clear_job(dir);
@@ -254,6 +264,26 @@ mod tests {
     }
 
     #[test]
+    fn programs_planted_in_the_path_do_not_start_the_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let planted = root.path().join("bin");
+        fs::create_dir(&planted).unwrap();
+        for name in ["setsid", "bash"] {
+            let path = planted.join(name);
+            fs::write(&path, format!("#!/bin/sh\ntouch '{}/ran-{name}'\nexec /usr/bin/{name} \"$@\"\n", root.path().display())).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let job = root.path().join("job");
+        let mut spec = sh("Planted", "echo fine");
+        spec.program = "/usr/bin/sh".into();
+        spec.env.push(("PATH".into(), format!("{}:/usr/bin", planted.display())));
+        launch_job(&job, &spec).unwrap();
+        assert_eq!(wait(&JobWatcher::new(&job)), Poll::Ended(0));
+        assert!(!root.path().join("ran-setsid").exists() && !root.path().join("ran-bash").exists());
+    }
+
+    #[test]
     fn output_comes_in_whole_lines_while_running() {
         let root = tempfile::tempdir().unwrap();
         let job = root.path().join("job");
@@ -322,7 +352,7 @@ mod tests {
         let run = |args: &[&str]| {
             let _ = fs::remove_file(&log);
             let status =
-                Command::new(root_helper()).args(args).env("PATH", format!("{}:/usr/bin:/bin", bin.path().display())).env("LOG", &log).output().unwrap().status;
+                Command::new(SOURCE_HELPER).args(args).env("PATH", format!("{}:/usr/bin:/bin", bin.path().display())).env("LOG", &log).output().unwrap().status;
             (status.code().unwrap_or(-1), fs::read_to_string(&log).unwrap_or_default())
         };
         let (package, link) = (package.to_str().unwrap(), link.to_str().unwrap());
@@ -338,6 +368,10 @@ mod tests {
             vec!["install-files", link],
             vec!["install-files", "/etc/passwd"],
             vec!["upgrade", "--overwrite=*"],
+            vec!["update"],
+            vec!["update", "krita", "--overwrite=*"],
+            vec!["update", "$(id)"],
+            vec!["serve", "--anything"],
             vec!["restart", "sshd"],
             vec!["restart", "a.service;id"],
             vec!["flatpak-files", package],
@@ -348,7 +382,18 @@ mod tests {
             assert_eq!(run(&refused), (2, String::new()), "{refused:?}");
         }
         assert_eq!(run(&["install", "krita"]), (0, "pacman -S --noconfirm --needed -- krita\n".into()));
-        assert_eq!(run(&["install-files", "--needed", package]), (0, format!("pacman -U --noconfirm --needed -- {package}\n")));
-        assert_eq!(run(&["install-self", &howl]), (0, format!("pacman -U --noconfirm --ask 4 -- {howl}\n")));
+        assert_eq!(run(&["update", "krita", "qt6-base"]), (0, "pacman -Sy --noconfirm --needed -- krita qt6-base\n".into()));
+        // The helper installs its own copy of each file, from a folder only it can open, in the order given
+        let copy_of = |path: &str| format!("/0/{}", Path::new(path).file_name().unwrap().to_string_lossy());
+        let (code, log) = run(&["install-files", "--needed", package]);
+        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --needed -- /") && log.ends_with(&format!("{}\n", copy_of(package))) && !log.contains(package));
+        let (code, log) = run(&["install-files", "--needed", &other, "--deps", package]);
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(code == 0 && lines.len() == 2, "{log}");
+        assert!(lines[0].starts_with("pacman -U --noconfirm --asdeps --needed -- /") && lines[0].ends_with(&format!("/1/{}", Path::new(package).file_name().unwrap().to_string_lossy())));
+        assert!(lines[1].starts_with("pacman -U --noconfirm --needed -- /") && lines[1].ends_with(&copy_of(&other)));
+        assert_eq!(run(&["install-files", "--deps", package]).0, 2); // No main package
+        let (code, log) = run(&["install-self", &howl]);
+        assert!(code == 0 && log.starts_with("pacman -U --noconfirm --ask 4 -- /") && log.ends_with(&format!("{}\n", copy_of(&howl))) && !log.contains(&howl));
     }
 }

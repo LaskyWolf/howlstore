@@ -1,10 +1,12 @@
 import QtQuick
 
 // The standing pup, drawn in a 114 × 80 box with its feet on the bottom edge.
-// `pose`: idle, walk, wag, bark, happy, crouch, slide, sad. wake() and hop() play once.
+// `pose`: idle, walk, wag, bark, happy, crouch, slide, sad, shy (eyes shut, looking away while a password is typed).
+// `keyed`: a key hangs from the collar while one password unlocks the store. wake() and hop() play once.
 Item {
     id: pup
     property string pose: "idle"
+    property bool keyed: false
     implicitWidth: 86
     implicitHeight: 60
 
@@ -17,11 +19,11 @@ Item {
     // Where each part rests in this pose; loops below add movement on top
     property real frontTurn: ({ happy: -18, crouch: -28, slide: -82 })[pose] ?? 0
     property real backTurn: ({ crouch: 32, slide: 82 })[pose] ?? 0
-    property real tailTurn: ({ slide: -58, sad: -72 })[pose] ?? 0
-    property real earFrontTurn: ({ crouch: -20, slide: -48, sad: -50 })[pose] ?? 0
-    property real earBackTurn: ({ crouch: -20, slide: -48, sad: -40 })[pose] ?? 0
-    property real headTurn: ({ crouch: -4, slide: -8, sad: 18 })[pose] ?? 0
-    property real headDrop: ({ crouch: 3, sad: 2 })[pose] ?? 0
+    property real tailTurn: ({ slide: -58, sad: -72, shy: -40 })[pose] ?? 0
+    property real earFrontTurn: ({ crouch: -20, slide: -48, sad: -50, shy: -44 })[pose] ?? 0
+    property real earBackTurn: ({ crouch: -20, slide: -48, sad: -40, shy: -40 })[pose] ?? 0
+    property real headTurn: ({ crouch: -4, slide: -8, sad: 18, shy: 26 })[pose] ?? 0
+    property real headDrop: ({ crouch: 3, sad: 2, shy: 2 })[pose] ?? 0
     property real bodyDrop: ({ crouch: 6, slide: 16 })[pose] ?? 0
     property real mouth: ["bark", "happy", "slide"].includes(pose) ? 1 : 0
     property real dust: pose === "slide" ? 1 : 0
@@ -194,7 +196,10 @@ Item {
                         Rotation { origin.x: 0; origin.y: 2.6; angle: pup.headTurn + pup.tilt - 16 * pup.bark },
                         Translate { y: pup.headDrop - 2 * pup.bark }
                     ]
-                    PupHead { mouth: pup.mouth; earFront: pup.earFrontTurn; earBack: pup.earBackTurn }
+                    PupHead { mouth: pup.mouth; earFront: pup.earFrontTurn; earBack: pup.earBackTurn; sleep: pup.pose === "shy"; keyed: pup.keyed
+                        lean: pup.headTurn + pup.tilt - 16 * pup.bark + pup.wiggle + pup.wakeTurn
+                        sway: 0.7 * pup.legSwing + 2.5 * pup.bounce + 14 * pup.bark - 1.5 * pup.tilt + 6 * pup.wiggle
+                    }
                 }
                 BentLeg { at: 30; turn: pup.backTurn + pup.legSwing }
                 Leg { at: 70; turn: pup.frontTurn - pup.legSwing }

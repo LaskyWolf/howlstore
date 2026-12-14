@@ -17,24 +17,26 @@ pub mod qobject {
         #[qproperty(bool, ready)]
         /// Problems of the last load, one per line
         #[qproperty(QString, problems)]
-        /// archlinux-appstream-data is missing: repository apps have no icons or descriptions
+        /// The system's app catalogue is missing: repository apps have no icons or descriptions
         #[qproperty(bool, metadata_missing)]
         /// The rankings come from the saved copy
         #[qproperty(bool, offline)]
+        /// Why the last refresh did not bring everything up to date; empty when it did
+        #[qproperty(QString, refresh_problem)]
         /// Grows when the catalogue, the rankings or the installed apps change; QML asks again then.
         #[qproperty(i32, revision)]
         /// JSON {"apps", "appsTotal", "others", "othersTotal"}: the answer to the last `search`
         #[qproperty(QString, results)]
-        #[qproperty(bool, searching)]
         /// JSON {"key", "ratings", "permissions"} for the app `load_extras` was last called for
         #[qproperty(QString, extras)]
         type Catalog = super::CatalogRust;
 
-        /// Reads the catalogue and the rankings.
+        /// Reads the catalogue and the rankings from this computer's lists. While a read runs, another one follows it.
         #[qinvokable]
         fn load(self: Pin<&mut Catalog>);
 
-        /// Forgets saved web answers and reads the rankings again.
+        /// Forgets saved web answers, downloads the Flatpak app lists, then reads everything like `load`. Pacman's lists
+        /// only change with a System Update: newer ones without the upgrade lead to partial upgrades.
         #[qinvokable]
         fn refresh(self: Pin<&mut Catalog>);
 
@@ -110,7 +112,7 @@ use howlstore_core::install_specs::{choose_package, flatpak_permissions, install
 use howlstore_core::jobs::JobSpec;
 use howlstore_core::leftovers::{delete_leftover, find_leftovers, flatpak_data, format_size};
 use howlstore_core::news::plain_description;
-use howlstore_system::appstream::Language;
+use howlstore_system::appstream::{flatpak_lists_checked, Language};
 use howlstore_system::catalogue::{self, flatpak_remotes};
 use howlstore_system::rankings::{load_rankings, ratings};
 use howlstore_system::update_check::{Sources, System};
@@ -186,11 +188,15 @@ pub struct CatalogRust {
     problems: QString,
     metadata_missing: bool,
     offline: bool,
+    refresh_problem: QString,
     revision: i32,
     results: QString,
-    searching: bool,
     extras: QString,
     now: Snapshot,
+    /// The sources the shown catalogue lacks
+    failed: Vec<&'static str>,
+    /// `load` was called during a read, which may have seen the older lists
+    load_again: bool,
     installed_text: String,
     search_serial: u64,
     extras_key: String,
@@ -382,14 +388,31 @@ impl qobject::Catalog {
         self.as_mut().set_revision(next);
     }
 
-    fn load(mut self: Pin<&mut Self>) {
+    fn load(self: Pin<&mut Self>) {
+        self.read(false);
+    }
+
+    fn refresh(self: Pin<&mut Self>) {
+        self.read(true);
+    }
+
+    fn read(mut self: Pin<&mut Self>, download: bool) {
         if *self.loading() {
+            self.as_mut().rust_mut().load_again |= !download;
             return;
         }
         self.as_mut().set_loading(true);
         let thread = self.qt_thread();
         std::thread::spawn(move || {
             let cache = paths::cache();
+            let mut refresh_problem = "";
+            if download {
+                http::forget(&cache);
+                if let Err(e) = catalogue::refresh_flatpak_lists(&System, || flatpak_lists_checked(&paths::home())) {
+                    eprintln!("howl-store: cannot refresh the Flatpak app lists: {e}");
+                    refresh_problem = "The Flatpak app lists could not be updated. Check your connection, then refresh again.";
+                }
+            }
             let (rankings, (found, problems), remotes) = std::thread::scope(|scope| {
                 let rankings = scope.spawn(|| load_rankings(&System, &cache));
                 let remotes = scope.spawn(|| flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default());
@@ -399,41 +422,28 @@ impl qobject::Catalog {
             // The AUR cache is written by the load above
             let zero_vote: HashMap<String, String> =
                 read_aur_cache(&cache.join("aur.bin")).unwrap_or_default().into_iter().filter(|e| !e.detailed()).map(|e| (e.name, e.version)).collect();
-            let missing = found.os_metadata_missing;
+            let (missing, failed) = (found.os_metadata_missing, found.failed);
             let data = Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes), rankings);
             let problems = problems.join("\n");
             let _ = thread.queue(move |mut catalog| {
-                let offline = data.rankings.offline;
-                catalog.as_mut().rust_mut().now.data = Arc::new(data);
                 catalog.as_mut().set_problems(QString::from(&problems));
-                catalog.as_mut().set_metadata_missing(missing);
-                catalog.as_mut().set_offline(offline);
-                catalog.as_mut().set_ready(true);
+                if *catalog.ready() && catalogue::lost_a_source(&catalog.rust().failed, &failed) {
+                    eprintln!("howl-store: kept the catalogue that was shown: {problems}");
+                    refresh_problem = "Some app sources could not be read, so the apps shown are from before. Refresh again.";
+                } else {
+                    let offline = data.rankings.offline;
+                    catalog.as_mut().rust_mut().now.data = Arc::new(data);
+                    catalog.as_mut().rust_mut().failed = failed;
+                    catalog.as_mut().set_metadata_missing(missing);
+                    catalog.as_mut().set_offline(offline);
+                    catalog.as_mut().set_ready(true);
+                    catalog.as_mut().bump();
+                }
+                catalog.as_mut().set_refresh_problem(QString::from(refresh_problem));
                 catalog.as_mut().set_loading(false);
-                catalog.bump();
-            });
-        });
-    }
-
-    fn refresh(mut self: Pin<&mut Self>) {
-        if !*self.ready() {
-            self.load();
-            return;
-        }
-        let d = &self.rust().now.data;
-        let (apps, zero_vote, remotes) = (d.apps.clone(), d.zero_vote.clone(), d.remotes.clone());
-        self.as_mut().set_loading(true);
-        let thread = self.qt_thread();
-        std::thread::spawn(move || {
-            let cache = paths::cache();
-            http::forget(&cache);
-            let data = Data::new(apps, zero_vote, remotes, load_rankings(&System, &cache));
-            let _ = thread.queue(move |mut catalog| {
-                let offline = data.rankings.offline;
-                catalog.as_mut().rust_mut().now.data = Arc::new(data);
-                catalog.as_mut().set_offline(offline);
-                catalog.as_mut().set_loading(false);
-                catalog.bump();
+                if std::mem::take(&mut catalog.as_mut().rust_mut().load_again) {
+                    catalog.load();
+                }
             });
         });
     }
@@ -463,16 +473,14 @@ impl qobject::Catalog {
         // ponytail: every search runs to the end even when a newer one replaced it; cancel stale ones if typing feels slow.
         let serial = self.rust().search_serial + 1;
         self.as_mut().rust_mut().search_serial = serial;
-        self.as_mut().set_searching(true);
         let now = self.rust().now.clone();
         let (query, source, category) = (query.to_string(), source.to_string(), category.to_string());
         let thread = self.qt_thread();
         std::thread::spawn(move || {
             let text = now.search(&query, &source, &category, sort, apps_limit, others_limit);
-            let _ = thread.queue(move |mut catalog| {
+            let _ = thread.queue(move |catalog| {
                 if catalog.rust().search_serial == serial {
-                    catalog.as_mut().set_results(QString::from(&text));
-                    catalog.set_searching(false);
+                    catalog.set_results(QString::from(&text));
                 }
             });
         });
@@ -626,7 +634,7 @@ impl qobject::Catalog {
             }
             let thread = self.qt_thread();
             std::thread::spawn(move || {
-                let found = installed::about_installed(&System, &id, &name, &source).unwrap_or_default();
+                let found = installed::about_installed(&System, &id, &name, &source, howlstore_system::system::current().family).unwrap_or_default();
                 let _ = thread.queue(move |mut catalog| {
                     catalog.as_mut().rust_mut().about.insert(key, found);
                     catalog.bump();
@@ -666,7 +674,7 @@ impl qobject::Catalog {
         let action = action.to_string();
         if action == "Remove" {
             let Some(package) = this.installed_package(&app) else { return error(format!("{} is not installed", app.name)) };
-            return match remove_job(&app.name, package, remove_unused) {
+            return match remove_job(&app.name, package, remove_unused, howlstore_system::system::current().manager) {
                 Ok((lane, spec)) => QString::from(&spec_json(lane, &spec).to_string()),
                 Err(e) => error(e),
             };
@@ -677,7 +685,7 @@ impl qobject::Catalog {
         if package.source == Source::Aur {
             return QString::from(&json!({ "aur": package.name }).to_string());
         }
-        match install_job(&app.name, package, action == "Reinstall", &this.data.remotes) {
+        match install_job(&app.name, package, action == "Reinstall", &this.data.remotes, howlstore_system::system::current().manager) {
             Ok((lane, spec)) => QString::from(&spec_json(lane, &spec).to_string()),
             Err(e) => error(e),
         }
@@ -780,13 +788,15 @@ fn open_request(apps: &[CatalogApp], ready: bool, text: &str) -> serde_json::Val
         if !ready {
             return json!({ "wait": true });
         }
-        // A .flatpak bundle is binary; only a .flatpakref names its app
-        let id = std::fs::read(path).ok().and_then(|bytes| howlstore_core::packages::flatpak_ref_id(&String::from_utf8_lossy(&bytes)));
+        // A .flatpak bundle is binary; only a .flatpakref names its app and the sources it trusts
+        let text = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+        let id = howlstore_core::packages::flatpak_ref_id(&text);
         if let Some(app) = id.and_then(|id| apps.iter().find(|a| a.component_id.eq_ignore_ascii_case(&id))) {
             return json!({ "key": app.key });
         }
         let name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        return json!({ "file": path, "name": name });
+        let value = |key| howlstore_core::packages::flatpak_ref_value(&text, key).unwrap_or_default();
+        return json!({ "file": path, "name": name, "source": value("Url"), "runtimeSource": value("RuntimeRepo") });
     }
     let mut wanted = text;
     if wanted.len() >= 10 && wanted[..10].eq_ignore_ascii_case("appstream:") {
@@ -851,7 +861,8 @@ mod tests {
         let file = dir.path().join("krita.flatpakref");
         std::fs::write(&file, "[Flatpak Ref]\nName=org.kde.krita.desktop\n").unwrap();
         assert_eq!(open_request(&apps, true, &format!("file://{}", file.display()))["key"], "org.kde.krita");
-        std::fs::write(&file, "[Flatpak Ref]\nName=org.other.App\n").unwrap();
-        assert_eq!(open_request(&apps, true, file.to_str().unwrap())["name"], "krita");
+        std::fs::write(&file, "[Flatpak Ref]\nName=org.other.App\nUrl=https://repo.example/\nRuntimeRepo=https://rt.example/x.flatpakrepo\n").unwrap();
+        let answer = open_request(&apps, true, file.to_str().unwrap());
+        assert_eq!((&answer["name"], &answer["source"], &answer["runtimeSource"]), (&json!("krita"), &json!("https://repo.example/"), &json!("https://rt.example/x.flatpakrepo")));
     }
 }

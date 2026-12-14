@@ -1,5 +1,5 @@
-//! Web requests. Every request names the store, follows redirects and has a time limit. Answers that change slowly
-//! (ratings, rankings) are kept for a day, and the last saved copy is used when the computer is offline.
+//! Web requests. Every request names the store, follows redirects and has a time limit. GitHub's answers are kept for
+//! an hour, and the last saved copy is used when GitHub fails.
 
 use sha1::{Digest, Sha1};
 use std::fs;
@@ -8,22 +8,25 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const USER_AGENT: &str = "HowlStore";
-const ONE_DAY: Duration = Duration::from_secs(24 * 3600);
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).user_agent(USER_AGENT).redirects(5).build()
+    ureq::AgentBuilder::new().timeout(timeout).user_agent(USER_AGENT).redirects(5).https_only(true).build()
 }
 
-/// The body of `url` (at most `first_bytes` of it when that is not 0), or the reason it could not be read.
+/// The body of `url` (at most `first_bytes` of it when that is not 0, and 32 MiB otherwise: feeds and GitHub answers are
+/// far smaller), or the reason it could not be read.
 pub fn get(url: &str, first_bytes: u64) -> Result<Vec<u8>, String> {
-    let response = agent(Duration::from_secs(20))
-        .get(url)
-        .set("Accept", "application/vnd.github+json, application/xml, text/html, */*")
-        .call()
-        .map_err(|e| why_not(&e))?;
+    let request = agent(Duration::from_secs(20)).get(url).set("Accept", "application/vnd.github+json, application/xml, text/html, */*");
+    // Once more after a server failure, from the first address: GitHub's file servers sometimes refuse (618) the signed
+    // link it just redirected to, and a new request gets a new link.
+    let response = match request.clone().call() {
+        Err(ureq::Error::Status(500.., _)) => request.call(),
+        other => other,
+    }
+    .map_err(|e| why_not(&e))?;
     let mut body = Vec::new();
     let reader = response.into_reader();
-    let result = if first_bytes > 0 { reader.take(first_bytes).read_to_end(&mut body) } else { reader.take(256 << 20).read_to_end(&mut body) };
+    let result = if first_bytes > 0 { reader.take(first_bytes).read_to_end(&mut body) } else { reader.take(32 << 20).read_to_end(&mut body) };
     result.map_err(|e| e.to_string())?;
     Ok(body)
 }
@@ -38,7 +41,11 @@ fn why_not(error: &ureq::Error) -> String {
             return rate_limit_message(reset.saturating_sub(now));
         }
     }
-    error.to_string()
+    match error {
+        // Without the address: a signed link is hundreds of characters long
+        ureq::Error::Status(status, _) => format!("the server answered with error {status}"),
+        other => other.to_string(),
+    }
 }
 
 fn rate_limit_message(seconds_left: u64) -> String {
@@ -76,29 +83,6 @@ pub fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension("part");
     fs::write(&temporary, data)?;
     fs::rename(temporary, path)
-}
-
-/// A JSON answer kept for a day in `cache_dir/http`. When the request fails or the answer is not a JSON object, the
-/// last saved copy is returned; empty when there is none.
-pub fn cached_json(cache_dir: &Path, url: &str) -> Vec<u8> {
-    let path = cache_path(cache_dir, url);
-    if fresh(&path, ONE_DAY) {
-        if let Ok(data) = fs::read(&path) {
-            return data;
-        }
-    }
-    let answer = agent(Duration::from_secs(15)).get(url).call().ok().and_then(|response| {
-        let mut body = Vec::new();
-        response.into_reader().take(64 << 20).read_to_end(&mut body).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&body).ok().filter(serde_json::Value::is_object).map(|_| body)
-    });
-    match answer {
-        Some(body) => {
-            let _ = save(&path, &body);
-            body
-        }
-        None => fs::read(&path).unwrap_or_default(),
-    }
 }
 
 pub fn cache_path(cache_dir: &Path, url: &str) -> PathBuf {
@@ -222,18 +206,4 @@ mod tests {
         assert_eq!(iso_date(1_715_904_000), "2024-05-17");
     }
 
-    #[test]
-    fn saved_answers_are_used_for_a_day_and_offline() {
-        let cache = tempfile::tempdir().unwrap();
-        // A saved answer for an address that cannot answer: fresh, it is returned without asking
-        let url = "http://127.0.0.1:9/howlstore-test.json";
-        save(&cache_path(cache.path(), url), br#"{"saved":true}"#).unwrap();
-        assert_eq!(cached_json(cache.path(), url), br#"{"saved":true}"#);
-        // Old, the request is tried, fails, and the old copy is still returned
-        let old = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
-        fs::File::options().write(true).open(cache_path(cache.path(), url)).unwrap().set_modified(old).unwrap();
-        assert_eq!(cached_json(cache.path(), url), br#"{"saved":true}"#);
-        forget(cache.path());
-        assert!(cached_json(cache.path(), url).is_empty());
-    }
 }

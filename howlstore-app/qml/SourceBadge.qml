@@ -1,11 +1,12 @@
 import QtQuick
+import org.howlstore.app
 
 // Colour and glyph that identify where an app comes from.
 Rectangle {
     id: badge
     property string source
     readonly property var look: source === "Flatpak" ? ["#3584e4", "package"]
-        : source === "Arch" ? ["#1c9fb4", "arch"]
+        : source === "Arch" ? ["#1c9fb4", SystemInfo.arch ? "arch" : "monitor"]   // The system's repositories
         : source === "AUR" || source === "AUR / local" ? ["#e5a50a", "aur"]
         : source === "AppImage" ? ["#9141ac", "app-window"]
         : source === "HowlStore" ? ["#26a269", "sparkle"]   // The store itself, updated from its GitHub releases

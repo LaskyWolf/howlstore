@@ -1,11 +1,9 @@
-//! The AUR as the store asks it: package facts and search through the RPC, the build files downloaded for review (never run
+//! The AUR as the store asks it: package facts through the RPC, the build files downloaded for review (never run
 //! here), and the pacman questions an AUR install needs: which dependencies the repositories lack, which packages are orphans.
 
 use crate::update_check::Sources;
-use howlstore_core::catalog::App;
 use howlstore_core::packages::{parse_orphans, valid_package_name, Orphan};
 use howlstore_core::review::{parse_aur_info, sha256, AurInfo, ReviewSnapshot};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -25,38 +23,6 @@ pub fn aur_info(sources: &dyn Sources, name: &str) -> Result<AurInfo, String> {
     let json = sources.get(&format!("https://aur.archlinux.org/rpc/v5/info?arg[]={}", encode(name)), 0).map_err(|e| format!("Cannot reach the AUR: {e}"))?;
     // The base becomes a git address later: an answer with a strange one is treated as no answer.
     parse_aur_info(&json).filter(|info| valid_package_name(&info.base)).ok_or_else(|| format!("The AUR does not list a package named {name}."))
-}
-
-/// AUR packages whose name or description matches `query`. Fewer than two characters search nothing. Results with a name or base
-/// pacman would not accept are dropped. `icon` is the package name; the interface falls back to a generic package icon.
-pub fn search_aur(sources: &dyn Sources, query: &str) -> Result<Vec<App>, String> {
-    let query = query.trim();
-    if query.chars().count() < 2 {
-        return Ok(Vec::new());
-    }
-    let body =
-        sources.get(&format!("https://aur.archlinux.org/rpc/v5/search/{}?by=name-desc", encode(query)), 0).map_err(|e| format!("AUR search failed: {e}"))?;
-    let root: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let Some(results) = root["results"].as_array() else { return Err("The AUR returned an invalid response.".into()) };
-    if root["type"] == "error" {
-        return Err(root["error"].as_str().unwrap_or("").to_string());
-    }
-    let text = |item: &Value, key: &str| item[key].as_str().unwrap_or("").to_string();
-    Ok(results
-        .iter()
-        .map(|item| App {
-            id: text(item, "Name"),
-            name: text(item, "Name"),
-            base: text(item, "PackageBase"),
-            summary: text(item, "Description"),
-            version: text(item, "Version"),
-            source: "AUR".into(),
-            homepage: text(item, "URL"),
-            icon: text(item, "Name"),
-            ..Default::default()
-        })
-        .filter(|app| valid_package_name(&app.id) && valid_package_name(&app.base))
-        .collect())
 }
 
 /// Build files downloaded for review: the text the user reads, the AUR commit it came from, and the snapshot that keeps the files
@@ -195,31 +161,6 @@ pub(crate) mod tests {
         assert_eq!(aur_info(&fake, "gone").unwrap_err(), "Cannot reach the AUR: offline");
         assert_eq!(aur_info(&fake, "--help").unwrap_err(), "Invalid AUR package name.");
         assert_eq!(fake.asked.lock().unwrap().len(), 3); // the invalid name was never sent
-    }
-
-    #[test]
-    fn search() {
-        let mut fake = Fake::default();
-        fake.pages.insert(
-            "https://aur.archlinux.org/rpc/v5/search/pac%20seek?by=name-desc".into(),
-            br#"{"type":"search","results":[{"Name":"pacseek","PackageBase":"pacseek","Version":"1.8-1","Description":"TUI","URL":"https://p.example"},{"Name":"$(id)","PackageBase":"x"}]}"#.to_vec(),
-        );
-        fake.pages.insert(
-            "https://aur.archlinux.org/rpc/v5/search/to?by=name-desc".into(),
-            br#"{"type":"error","results":[],"error":"Too many package results."}"#.to_vec(),
-        );
-        fake.pages.insert("https://aur.archlinux.org/rpc/v5/search/xx?by=name-desc".into(), b"<html>".to_vec());
-        let found = search_aur(&fake, " pac seek ").unwrap();
-        assert_eq!(found.len(), 1);
-        let app = &found[0];
-        assert_eq!(
-            (app.id.as_str(), app.base.as_str(), app.version.as_str(), app.source.as_str(), app.homepage.as_str()),
-            ("pacseek", "pacseek", "1.8-1", "AUR", "https://p.example")
-        );
-        assert_eq!(search_aur(&fake, "to").unwrap_err(), "Too many package results.");
-        assert_eq!(search_aur(&fake, "xx").unwrap_err(), "The AUR returned an invalid response.");
-        assert_eq!(search_aur(&fake, "zz").unwrap_err(), "AUR search failed: offline");
-        assert_eq!(search_aur(&fake, " a ").unwrap(), []);
     }
 
     /// A fake git whose clone writes `files` (name, content) into the checkout, or a symlink for content "->target".

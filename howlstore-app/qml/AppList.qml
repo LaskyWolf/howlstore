@@ -1,4 +1,5 @@
 import QtQuick
+import org.howlstore.app
 import QtQuick.Controls
 import QtQuick.Layouts
 
@@ -91,13 +92,14 @@ Rectangle {
                             Layout.preferredHeight: 24
                             Layout.alignment: Qt.AlignVCenter
                             ToolTip.visible: markHover.hovered
-                            ToolTip.text: modelData === "Repo" ? "Arch repositories" : modelData
+                            ToolTip.text: modelData === "Repo" ? SystemInfo.name + " repositories" : modelData
                             HoverHandler { id: markHover }
                         }
                     }
                     Label {
                         visible: !row.entry.badge && !row.onlySources && text !== ""
                         text: row.entry.metadata ?? ""
+                        textFormat: Text.PlainText
                         font.pointSize: 10
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignRight
