@@ -168,47 +168,58 @@ pub fn load_aur(cache_dir: &Path, download: impl Fn(Option<SystemTime>) -> Condi
     let _ = fs::create_dir_all(cache_dir);
     let (gz, bin) = (cache_dir.join("aur.json.gz"), cache_dir.join("aur.bin"));
     let fresh = modified(&bin).is_some_and(|time| SystemTime::now().duration_since(time).unwrap_or_default() < Duration::from_secs(24 * 3600));
-    let build = |downloaded: Option<Vec<u8>>, notice: String| -> (Vec<AurEntry>, String) {
-        if downloaded.is_none() {
-            if let Some(entries) = read_aur_cache(&bin) {
-                return (entries, notice);
-            }
-        }
-        let Some(compressed) = downloaded.or_else(|| fs::read(&gz).ok()).filter(|d| !d.is_empty()) else {
-            return (Vec::new(), "The AUR package list is not downloaded yet. Check your connection and restart HowlStore.".into());
-        };
-        let Some(json) = gunzip(&compressed) else {
-            return (Vec::new(), "The downloaded AUR package list is damaged. It will download again on the next start.".into());
-        };
-        let Some(entries) = parse_aur_dump(&json) else { return (Vec::new(), "The AUR package list has an unexpected format.".into()) };
-        if !write_aur_cache(&bin, &entries) {
-            return (entries, "Cannot save the AUR cache; the list will be parsed again next start.".into());
-        }
-        (entries, notice)
-    };
     if fresh {
-        return build(None, String::new());
+        return build_aur(&gz, &bin, None, String::new());
     }
-    let since = if bin.exists() { modified(&gz) } else { None };
+    let (downloaded, notice) = refresh_aur_dump(&gz, &bin, download);
+    build_aur(&gz, &bin, downloaded, notice)
+}
+
+/// Asks the server for a newer dump than the saved one. Returns the new dump, if one came, and a notice for the user.
+fn refresh_aur_dump(gz: &Path, bin: &Path, download: impl Fn(Option<SystemTime>) -> Conditional) -> (Option<Vec<u8>>, String) {
+    let since = if bin.exists() { modified(gz) } else { None };
     match download(since) {
         Conditional::Changed { body, modified } => {
-            if http::save(&gz, &body).is_ok() {
-                // Server time, so the next If-Modified-Since matches the server's clock
-                if let Some(time) = modified {
-                    touch(&gz, time);
-                }
-            }
-            build(Some(body), String::new())
+            save_aur_dump(gz, &body, modified);
+            (Some(body), String::new())
         }
         Conditional::Unchanged => {
-            touch(&bin, SystemTime::now()); // Unchanged upstream: the cache is fresh for another day
-            build(None, String::new())
+            touch(bin, SystemTime::now()); // Unchanged upstream: the cache is fresh for another day
+            (None, String::new())
         }
         Conditional::Failed(error) => {
             let notice = if bin.exists() { format!("Cannot refresh the AUR package list ({error}). Showing the saved list.") } else { String::new() };
-            build(None, notice)
+            (None, notice)
         }
     }
+}
+
+/// Saves the downloaded dump with the server's time, so the next If-Modified-Since matches the server's clock.
+fn save_aur_dump(gz: &Path, body: &[u8], server_time: Option<SystemTime>) {
+    if http::save(gz, body).is_err() {
+        return;
+    }
+    if let Some(time) = server_time {
+        touch(gz, time);
+    }
+}
+
+/// The entries from the compact cache when nothing new was downloaded, else parsed from the dump and cached.
+fn build_aur(gz: &Path, bin: &Path, downloaded: Option<Vec<u8>>, notice: String) -> (Vec<AurEntry>, String) {
+    if let Some(entries) = downloaded.is_none().then(|| read_aur_cache(bin)).flatten() {
+        return (entries, notice);
+    }
+    let Some(compressed) = downloaded.or_else(|| fs::read(gz).ok()).filter(|d| !d.is_empty()) else {
+        return (Vec::new(), "The AUR package list is not downloaded yet. Check your connection and restart HowlStore.".into());
+    };
+    let Some(json) = gunzip(&compressed) else {
+        return (Vec::new(), "The downloaded AUR package list is damaged. It will download again on the next start.".into());
+    };
+    let Some(entries) = parse_aur_dump(&json) else { return (Vec::new(), "The AUR package list has an unexpected format.".into()) };
+    if !write_aur_cache(bin, &entries) {
+        return (entries, "Cannot save the AUR cache; the list will be parsed again next start.".into());
+    }
+    (entries, notice)
 }
 
 /// Everything the catalogue is made of.
@@ -241,107 +252,177 @@ pub fn lost_a_source(old: &[&str], new: &[&str]) -> bool {
 /// One entry per described app with every source that provides it, then the repo and AUR packages nothing describes,
 /// then merged across sources.
 pub fn assemble(parts: &Parts) -> Catalogue {
-    let repo_by_name: HashMap<&str, &RepoPackage> = parts.repos.iter().map(|p| (p.name.as_str(), p)).collect();
-    let aur_by_name: HashMap<&str, &AurEntry> = parts.aur.iter().map(|e| (e.name.as_str(), e)).collect();
-    let (mut arch_claimed, mut aur_claimed, mut seen_flatpaks) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let index = Index::new(parts);
+    let mut seen_flatpaks = HashSet::new();
     let mut apps = Vec::new();
     for component in &parts.components {
-        let mut app = CatalogApp::default();
-        let overlay = component.origin == "howlstore";
+        if let Some(packages) = index.packages_of(component, &mut seen_flatpaks) {
+            apps.push(described_app(component, packages, &index.repos));
+        }
+    }
+    // Stray files in /usr/share/swcatalog can name packages; only Arch's catalogue matches repo packages.
+    let os_metadata_missing = !apps.iter().any(|a| a.origin == MetadataOrigin::AppStream && a.packages.iter().any(|p| p.source == Source::Repo));
+    let leftovers = leftover_repo_apps(&parts.repos, &apps).chain(leftover_aur_apps(&parts.aur, &apps)).collect::<Vec<_>>();
+    apps.extend(leftovers);
+    let (apps, stats) = merge_catalog(apps, &parts.overrides);
+    Catalogue { apps, stats, os_metadata_missing, failed: Vec::new() }
+}
+
+/// The parts looked up by name while descriptions are matched with packages.
+struct Index<'a> {
+    repos: HashMap<&'a str, &'a RepoPackage>,
+    aur: HashMap<&'a str, &'a AurEntry>,
+    /// "id/branch" -> (remote, version)
+    flatpak_offers: &'a HashMap<String, (String, String)>,
+}
+
+impl<'a> Index<'a> {
+    fn new(parts: &'a Parts) -> Self {
+        Index {
+            repos: parts.repos.iter().map(|p| (p.name.as_str(), p)).collect(),
+            aur: parts.aur.iter().map(|e| (e.name.as_str(), e)).collect(),
+            flatpak_offers: &parts.flatpak_offers,
+        }
+    }
+
+    /// Every package that provides the described app. None when there is none, or when the app is a Flatpak already
+    /// listed (`seen_flatpaks`) or a bundle that is not a Flatpak app.
+    fn packages_of(&self, component: &Component, seen_flatpaks: &mut HashSet<String>) -> Option<Vec<Package>> {
+        let mut packages = Vec::new();
         if let Some((id, branch)) = component.flatpak_ref() {
             // Flathub added as both a system and a user remote lists every app twice
             if !seen_flatpaks.insert(format!("{id}/{branch}")) {
-                continue;
+                return None;
             }
-            // The remote comes from `flatpak remote-ls`: newer Flatpak writes origin="flatpak" into every remote's catalogue,
-            // and `flatpak install flatpak <id>` finds no such remote.
-            let offer = parts.flatpak_offers.get(&format!("{id}/{branch}"));
-            let remote = offer.map_or(component.origin.as_str(), |(r, _)| r.as_str());
-            app.packages.push(Package::new(Source::Flatpak, &id, remote, offer.map_or("", |(_, v)| v.as_str())));
+            packages.push(self.flatpak_package(component, &id, &branch));
         } else if component.flatpak_bundle.is_some() {
-            continue;
+            return None;
         }
-        for name in &component.pkgnames {
-            if let Some(package) = repo_by_name.get(name.as_str()) {
-                app.packages.push(Package::new(Source::Repo, &package.name, &package.repo, &package.version));
-                if !overlay {
-                    arch_claimed.insert(name.clone());
-                }
-            } else if let Some(entry) = aur_by_name.get(name.as_str()) {
-                // Our overlay describes AUR packages by name
-                app.packages.push(Package { popularity: entry.popularity, ..Package::new(Source::Aur, &entry.name, "aur", &entry.version) });
-                aur_claimed.insert(name.clone());
-            }
-        }
-        if app.packages.is_empty() {
-            continue; // Metadata for a package that no enabled repo provides
-        }
-        app.key = normalize_component_id(&component.id);
-        app.name = component.name.clone();
-        app.summary = component.summary.clone();
-        app.description = component.description.clone();
-        app.homepage = component.urls.iter().find(|(kind, _)| kind == "homepage").map(|(_, u)| u.clone()).unwrap_or_default();
-        // Arch generates many entries from desktop files without a website; the package URL still identifies the project.
-        if app.homepage.is_empty() {
-            if let Some(package) = app.packages.iter().find(|p| p.source == Source::Repo) {
-                app.homepage = repo_by_name[package.name.as_str()].url.clone();
-            }
-        }
-        for kind in ["homepage", "vcs-browser", "bugtracker", "help", "donation", "translate", "contribute", "faq"] {
-            if let Some((_, url)) = component.urls.iter().find(|(k, url)| k == kind && (url.starts_with("https://") || url.starts_with("http://"))) {
-                app.links.push(Link { kind: kind.into(), url: url.clone() });
-            }
-        }
-        app.categories = component.categories.clone();
-        app.keywords = component.keywords.clone();
-        app.component_id = component.id.clone();
-        app.desktop_id = component.desktop_id.clone().unwrap_or_default();
-        if let Some(release) = component.releases.first() {
-            app.release_version = release.version.clone();
-            app.release_date = if release.timestamp > 0 { http::iso_date(release.timestamp) } else { String::new() };
-            app.release_notes = release.description.clone();
-            app.older_releases = component.releases[1..]
-                .iter()
-                .take(7)
-                .map(|older| Release {
-                    version: older.version.clone(),
-                    date: if older.timestamp > 0 { http::iso_date(older.timestamp) } else { String::new() },
-                    notes: older.description.chars().take(4000).collect(),
-                })
-                .collect();
-        }
-        app.icon_path = component.cached_icon().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        if app.icon_path.is_empty() {
-            app.icon = component.fallback_icon().unwrap_or_default().to_string();
-        }
-        app.screenshots = component.screenshot_urls(4);
-        app.origin = if overlay { MetadataOrigin::Overlay } else { MetadataOrigin::AppStream };
-        apps.push(app);
+        packages.extend(component.pkgnames.iter().filter_map(|name| self.named_package(name)));
+        // Empty: metadata for a package that no enabled repo provides
+        (!packages.is_empty()).then_some(packages)
     }
-    // Stray files in /usr/share/swcatalog can name packages; only Arch's catalogue matches repo packages.
-    let os_metadata_missing = arch_claimed.is_empty();
-    let claimed: HashSet<String> = apps.iter().flat_map(|a| &a.packages).filter(|p| p.source == Source::Repo).map(|p| p.name.clone()).collect();
-    for package in parts.repos.iter().filter(|p| !claimed.contains(&p.name)) {
-        apps.push(CatalogApp {
-            key: format!("pkg:{}", package.name),
-            name: package.name.clone(),
-            summary: package.description.clone(),
-            packages: vec![Package::new(Source::Repo, &package.name, &package.repo, &package.version)],
-            ..Default::default()
-        });
+
+    /// The remote comes from `flatpak remote-ls`: newer Flatpak writes origin="flatpak" into every remote's catalogue,
+    /// and `flatpak install flatpak <id>` finds no such remote.
+    fn flatpak_package(&self, component: &Component, id: &str, branch: &str) -> Package {
+        let offer = self.flatpak_offers.get(&format!("{id}/{branch}"));
+        let remote = offer.map_or(component.origin.as_str(), |(r, _)| r.as_str());
+        Package::new(Source::Flatpak, id, remote, offer.map_or("", |(_, v)| v.as_str()))
     }
-    for entry in parts.aur.iter().filter(|e| e.detailed() && !aur_claimed.contains(&e.name)) {
-        apps.push(CatalogApp {
-            key: format!("aur:{}", entry.name),
-            name: entry.name.clone(),
-            summary: entry.description.clone(),
-            homepage: entry.url.clone(),
-            packages: vec![Package { popularity: entry.popularity, ..Package::new(Source::Aur, &entry.name, "aur", &entry.version) }],
-            ..Default::default()
-        });
+
+    /// The repository package with this name, else the AUR one: our overlay describes AUR packages by name.
+    fn named_package(&self, name: &str) -> Option<Package> {
+        if let Some(package) = self.repos.get(name) {
+            return Some(Package::new(Source::Repo, &package.name, &package.repo, &package.version));
+        }
+        self.aur.get(name).map(|entry| aur_package(entry))
     }
-    let (apps, stats) = merge_catalog(apps, &parts.overrides);
-    Catalogue { apps, stats, os_metadata_missing, failed: Vec::new() }
+}
+
+fn aur_package(entry: &AurEntry) -> Package {
+    Package { popularity: entry.popularity, ..Package::new(Source::Aur, &entry.name, "aur", &entry.version) }
+}
+
+/// The catalogue entry of an AppStream description and the packages that provide it.
+fn described_app(component: &Component, packages: Vec<Package>, repos: &HashMap<&str, &RepoPackage>) -> CatalogApp {
+    let homepage = homepage(component, &packages, repos);
+    let icon_path = component.cached_icon().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let icon = if icon_path.is_empty() { component.fallback_icon().unwrap_or_default().to_string() } else { String::new() };
+    let app = CatalogApp {
+        key: normalize_component_id(&component.id),
+        name: component.name.clone(),
+        summary: component.summary.clone(),
+        description: component.description.clone(),
+        homepage,
+        links: links(component),
+        categories: component.categories.clone(),
+        keywords: component.keywords.clone(),
+        component_id: component.id.clone(),
+        desktop_id: component.desktop_id.clone().unwrap_or_default(),
+        icon_path,
+        icon,
+        screenshots: component.screenshot_urls(4),
+        origin: if component.origin == "howlstore" { MetadataOrigin::Overlay } else { MetadataOrigin::AppStream },
+        packages,
+        ..Default::default()
+    };
+    with_releases(app, &component.releases)
+}
+
+/// The described website. Arch generates many entries from desktop files without one; the package URL still
+/// identifies the project.
+fn homepage(component: &Component, packages: &[Package], repos: &HashMap<&str, &RepoPackage>) -> String {
+    let described = component.urls.iter().find(|(kind, _)| kind == "homepage").map(|(_, u)| u.clone()).unwrap_or_default();
+    if !described.is_empty() {
+        return described;
+    }
+    packages.iter().find(|p| p.source == Source::Repo).map(|p| repos[p.name.as_str()].url.clone()).unwrap_or_default()
+}
+
+/// The web links of each kind the store shows, in this order.
+fn links(component: &Component) -> Vec<Link> {
+    let is_web = |url: &str| url.starts_with("https://") || url.starts_with("http://");
+    ["homepage", "vcs-browser", "bugtracker", "help", "donation", "translate", "contribute", "faq"]
+        .into_iter()
+        .filter_map(|kind| component.urls.iter().find(|(k, url)| k == kind && is_web(url)).map(|(_, url)| Link { kind: kind.into(), url: url.clone() }))
+        .collect()
+}
+
+/// The newest release in the app's own fields, and up to seven older ones (newest first).
+fn with_releases(app: CatalogApp, releases: &[crate::appstream::Release]) -> CatalogApp {
+    let Some((latest, older)) = releases.split_first() else { return app };
+    let older_releases = older
+        .iter()
+        .take(7)
+        .map(|older| Release { version: older.version.clone(), date: date_of(older.timestamp), notes: older.description.chars().take(4000).collect() })
+        .collect();
+    CatalogApp {
+        release_version: latest.version.clone(),
+        release_date: date_of(latest.timestamp),
+        release_notes: latest.description.clone(),
+        older_releases,
+        ..app
+    }
+}
+
+/// The ISO date of a release, empty when it has none.
+fn date_of(timestamp: i64) -> String {
+    if timestamp > 0 {
+        http::iso_date(timestamp)
+    } else {
+        String::new()
+    }
+}
+
+/// The repository packages no description provides, one entry each.
+fn leftover_repo_apps<'a>(repos: &'a [RepoPackage], apps: &[CatalogApp]) -> impl Iterator<Item = CatalogApp> + 'a {
+    let claimed = claimed_names(apps, Source::Repo);
+    repos.iter().filter(move |p| !claimed.contains(&p.name)).map(|package| CatalogApp {
+        key: format!("pkg:{}", package.name),
+        name: package.name.clone(),
+        summary: package.description.clone(),
+        packages: vec![Package::new(Source::Repo, &package.name, &package.repo, &package.version)],
+        ..Default::default()
+    })
+}
+
+/// The AUR packages with details that no description provides, one entry each.
+fn leftover_aur_apps<'a>(aur: &'a [AurEntry], apps: &[CatalogApp]) -> impl Iterator<Item = CatalogApp> + 'a {
+    let claimed = claimed_names(apps, Source::Aur);
+    aur.iter().filter(move |e| e.detailed() && !claimed.contains(&e.name)).map(|entry| CatalogApp {
+        key: format!("aur:{}", entry.name),
+        name: entry.name.clone(),
+        summary: entry.description.clone(),
+        homepage: entry.url.clone(),
+        packages: vec![aur_package(entry)],
+        ..Default::default()
+    })
+}
+
+/// The names of the packages from `source` that the entries already provide.
+fn claimed_names(apps: &[CatalogApp], source: Source) -> HashSet<String> {
+    apps.iter().flat_map(|a| &a.packages).filter(|p| p.source == source).map(|p| p.name.clone()).collect()
 }
 
 /// Reads every source side by side and assembles the catalogue. Problems are reported, and the sources that worked
@@ -519,6 +600,38 @@ mod tests {
         assert_eq!(krita.homepage, "https://krita.org"); // From the package when the metadata has no website
         let hello = catalogue.apps.iter().find(|a| a.key == "org.cachyos.hello").unwrap();
         assert_eq!((hello.origin, hello.packages[0].source, hello.packages[0].popularity), (MetadataOrigin::Overlay, Source::Aur, 1.5));
+    }
+
+    #[test]
+    fn described_app_fields_and_missing_os_metadata() {
+        use crate::appstream::{Icon, Release as Released};
+        let release = |version: &str, timestamp| Released { version: version.into(), timestamp, description: format!("<p>{version}</p>") };
+        let hello = Component {
+            urls: vec![
+                ("bugtracker".into(), "https://bugs.example".into()),
+                ("homepage".into(), "https://hello.example".into()),
+                ("help".into(), "ftp://help.example".into()), // Not a web address: no link
+            ],
+            releases: vec![release("3", 1_715_904_000), release("2", 0), release("1", 1_600_000_000)],
+            icons: vec![Icon { kind: "stock".into(), width: 0, value: "hello".into() }],
+            desktop_id: Some("hello.desktop".into()),
+            ..component("org.example.Hello", "howlstore", &["hello"], None) // The overlay naming a repo package
+        };
+        let parts = Parts {
+            components: vec![hello],
+            repos: vec![RepoPackage { name: "hello".into(), repo: "extra".into(), version: "3-1".into(), description: String::new(), url: String::new() }],
+            ..Default::default()
+        };
+        let catalogue = assemble(&parts);
+        assert!(catalogue.os_metadata_missing, "only the overlay matched a repo package");
+        let app = &catalogue.apps[0];
+        let links: Vec<_> = app.links.iter().map(|l| (l.kind.as_str(), l.url.as_str())).collect();
+        assert_eq!(links, [("homepage", "https://hello.example"), ("bugtracker", "https://bugs.example")]);
+        assert_eq!((app.homepage.as_str(), app.icon.as_str(), app.icon_path.as_str(), app.desktop_id.as_str()), ("https://hello.example", "hello", "", "hello.desktop"));
+        assert_eq!((app.release_version.as_str(), app.release_date.as_str(), app.release_notes.as_str()), ("3", "2024-05-17", "<p>3</p>"));
+        let older: Vec<_> = app.older_releases.iter().map(|r| (r.version.as_str(), r.date.as_str())).collect();
+        assert_eq!(older, [("2", ""), ("1", "2020-09-13")]);
+        assert_eq!(app.origin, MetadataOrigin::Overlay);
     }
 
     #[test]
