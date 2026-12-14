@@ -35,33 +35,61 @@ fn job(lane: &str, title: &str, program: &str, args: Vec<String>, steps: Vec<Str
 /// else is a system package. `action`: "update" (a button of its own; an Arch package may bring others along, see
 /// `update_together`), "system" (only System Update updates it, the button is shown disabled) or "none".
 pub fn update_rows(entries: &[UpdateEntry], installed: &[InstalledApp], family: Family) -> Vec<Value> {
-    let known = |id: &str| installed.iter().find(|a| a.id == id && (a.source == "Arch" || a.source == "AUR / local"));
-    let mut rows: Vec<Value> = entries
-        .iter()
-        .map(|entry| {
-            let own = matches!(entry.source.as_str(), "Flatpak" | "AppImage" | "HowlStore");
-            let package = if entry.source == "Flatpak" { None } else { known(&entry.id) };
-            let installed_icon = installed.iter().find(|a| a.id == entry.id && !a.icon.is_empty()).map(|a| a.icon.clone());
-            let icon = match entry.source.as_str() {
-                "HowlStore" => "io.github.laskywolf.HowlStore".to_string(),
-                "Flatpak" | "AppImage" => {
-                    installed_icon.unwrap_or_else(|| if entry.source == "Flatpak" { entry.id.clone() } else { "application-x-executable".into() })
-                }
-                _ => package.map(|p| p.icon.clone()).filter(|i| !i.is_empty()).unwrap_or_else(|| "package-x-generic".into()),
-            };
-            let (from, to) = if entry.from.is_empty() { (String::new(), String::new()) } else { version_diff(&entry.from, &entry.to) };
-            json!({
-                "id": entry.id, "source": entry.source,
-                "group": if own || package.is_some() { "Apps" } else { "System packages" },
-                "name": package.map_or(entry.name.as_str(), |p| p.name.as_str()),
-                "icon": icon,
-                "version": if entry.from.is_empty() { format!("Version {}", entry.to) } else { format!("{from}&nbsp;&nbsp;→&nbsp;&nbsp;{to}") },
-                "action": if own || (entry.source == "Arch" && family == Family::Arch) { "update" } else if package.is_some() { "system" } else { "none" },
-            })
-        })
-        .collect();
+    let mut rows: Vec<Value> = entries.iter().map(|entry| update_row(entry, installed, family)).collect();
     rows.sort_by_key(|row| row["group"] != "Apps"); // Stable: each group keeps the order of the check
     rows
+}
+
+fn update_row(entry: &UpdateEntry, installed: &[InstalledApp], family: Family) -> Value {
+    // Flatpaks, AppImages and the store itself are updated by the store, one by one
+    let own = matches!(entry.source.as_str(), "Flatpak" | "AppImage" | "HowlStore");
+    let package = menu_package(entry, installed);
+    json!({
+        "id": entry.id, "source": entry.source,
+        "group": if own || package.is_some() { "Apps" } else { "System packages" },
+        "name": package.map_or(entry.name.as_str(), |p| p.name.as_str()),
+        "icon": row_icon(entry, package, installed),
+        "version": row_version(entry),
+        "action": row_action(entry, own, package.is_some(), family),
+    })
+}
+
+/// The installed Arch or AUR package of an update that has a menu entry, which makes it an app.
+fn menu_package<'a>(entry: &UpdateEntry, installed: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
+    if entry.source == "Flatpak" {
+        return None;
+    }
+    installed.iter().find(|a| a.id == entry.id && (a.source == "Arch" || a.source == "AUR / local"))
+}
+
+fn row_icon(entry: &UpdateEntry, package: Option<&InstalledApp>, installed: &[InstalledApp]) -> String {
+    let installed_icon = || installed.iter().find(|a| a.id == entry.id && !a.icon.is_empty()).map(|a| a.icon.clone());
+    match entry.source.as_str() {
+        "HowlStore" => "io.github.laskywolf.HowlStore".to_string(),
+        "Flatpak" => installed_icon().unwrap_or_else(|| entry.id.clone()),
+        "AppImage" => installed_icon().unwrap_or_else(|| "application-x-executable".into()),
+        _ => package.map(|p| p.icon.clone()).filter(|i| !i.is_empty()).unwrap_or_else(|| "package-x-generic".into()),
+    }
+}
+
+/// "Version 2.0" when the installed version is unknown, else both versions with what changed marked.
+fn row_version(entry: &UpdateEntry) -> String {
+    if entry.from.is_empty() {
+        return format!("Version {}", entry.to);
+    }
+    let (from, to) = version_diff(&entry.from, &entry.to);
+    format!("{from}&nbsp;&nbsp;→&nbsp;&nbsp;{to}")
+}
+
+/// See [`update_rows`]: on Arch a repository package updates on its own; elsewhere PackageKit updates everything at once.
+fn row_action(entry: &UpdateEntry, own: bool, app_package: bool, family: Family) -> &'static str {
+    if own || (entry.source == "Arch" && family == Family::Arch) {
+        "update"
+    } else if app_package {
+        "system"
+    } else {
+        "none"
+    }
 }
 
 /// Important news (manual interventions) published since the last System Update, or in the last 14 days when there was
@@ -77,39 +105,58 @@ pub fn news_since(news: &[NewsItem], last_update: Option<NaiveDate>, today: Naiv
 
 /// The text of the System Update confirmation.
 pub fn system_update_text(entries: &[UpdateEntry], headlines: &[String], manager: Manager) -> String {
-    let upgrade = if manager == Manager::PackageKit { "PackageKit" } else { "pacman -Syu" };
-    let count = |source: &str| entries.iter().filter(|e| e.source == source).count();
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let (arch, aur, flatpaks, images) = (count("Arch"), count("AUR"), count("Flatpak"), count("AppImage"));
-    let mut lines = vec![if arch > 0 {
-        format!("• {}: a full system upgrade ({upgrade})", plural(arch, "repository package", "repository packages"))
-    } else {
-        format!("• The system: syncs the package databases and upgrades anything new ({upgrade})")
-    }];
-    if aur > 0 {
-        lines.push(format!("• {}: you review each recipe before it is built", plural(aur, "AUR package", "AUR packages")));
-    }
-    if flatpaks > 0 {
-        lines.push(format!("• {}", plural(flatpaks, "Flatpak app", "Flatpak apps")));
-    }
-    if images > 0 {
-        lines.push(format!("• {}", plural(images, "AppImage", "AppImages")));
-    }
+    let mut lines = vec![system_line(entries, manager)];
+    lines.extend(counted_lines(entries));
     if let Some(store) = entries.iter().find(|e| e.source == "HowlStore") {
         lines.push(format!("• HowlStore {} from GitHub, last: it is built and installed after everything else, then the store restarts", store.to));
     }
     if manager == Manager::Pacman {
         lines.push("• Afterwards: old cached packages are removed (three versions of each stay), services running old files are offered for a restart, and orphan packages are listed, never removed without asking".into());
     }
-    let news = if headlines.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nNews since your last update:\n{}\nOpen the News page to read it before you continue.", headlines.join("\n"))
-    };
     format!(
-        "This updates:\n{}{news}\n\nThe system comes first. You will be asked for your password, and if the system upgrade fails nothing else is updated. The update keeps running if you close HowlStore.",
-        lines.join("\n")
+        "This updates:\n{}{}\n\nThe system comes first. You will be asked for your password, and if the system upgrade fails nothing else is updated. The update keeps running if you close HowlStore.",
+        lines.join("\n"),
+        news_text(headlines)
     )
+}
+
+fn count(entries: &[UpdateEntry], source: &str) -> usize {
+    entries.iter().filter(|e| e.source == source).count()
+}
+
+/// "1 Flatpak app", "2 Flatpak apps".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn system_line(entries: &[UpdateEntry], manager: Manager) -> String {
+    let upgrade = if manager == Manager::PackageKit { "PackageKit" } else { "pacman -Syu" };
+    match count(entries, "Arch") {
+        0 => format!("• The system: syncs the package databases and upgrades anything new ({upgrade})"),
+        arch => format!("• {}: a full system upgrade ({upgrade})", plural(arch, "repository package", "repository packages")),
+    }
+}
+
+/// A line for each kind of update after the system that has any: source, singular, plural, and what follows.
+fn counted_lines(entries: &[UpdateEntry]) -> Vec<String> {
+    const KINDS: [(&str, &str, &str, &str); 3] = [
+        ("AUR", "AUR package", "AUR packages", ": you review each recipe before it is built"),
+        ("Flatpak", "Flatpak app", "Flatpak apps", ""),
+        ("AppImage", "AppImage", "AppImages", ""),
+    ];
+    KINDS
+        .iter()
+        .map(|&(source, one, many, note)| (count(entries, source), one, many, note))
+        .filter(|&(n, ..)| n > 0)
+        .map(|(n, one, many, note)| format!("• {}{note}", plural(n, one, many)))
+        .collect()
+}
+
+fn news_text(headlines: &[String]) -> String {
+    if headlines.is_empty() {
+        return String::new();
+    }
+    format!("\n\nNews since your last update:\n{}\nOpen the News page to read it before you continue.", headlines.join("\n"))
 }
 
 /// The AppImage arguments of the update script: "id<TAB>url<TAB>sha1<TAB>name" each.
@@ -190,28 +237,32 @@ pub fn removal_option(app: &InstalledApp) -> Option<&'static str> {
 pub fn removal_job(app: &InstalledApp, extra: bool, manager: Manager) -> Result<Value, String> {
     let title = format!("Remove {}", app.name);
     match app.source.as_str() {
-        "Flatpak" if flatpak_id(&app.id) => {
-            let script = if extra {
-                "flatpak uninstall -y --noninteractive \"$1\" && flatpak uninstall -y --noninteractive --unused"
-            } else {
-                "flatpak uninstall -y --noninteractive \"$1\""
-            };
-            Ok(job("flatpak", &title, "bash", ["-c", script, "howl-store-remove", &app.id].map(String::from).to_vec(), Vec::new()))
-        }
-        // PackageKit asks for the password itself; --autoremove also removes the dependencies nothing else needs
-        "Arch" if manager == Manager::PackageKit && valid_package_name(&app.id) => {
-            let mut args = vec!["remove", "-y", "--plain"];
-            if extra {
-                args.push("--autoremove");
-            }
-            args.extend(["--", &app.id]);
-            Ok(job("pacman", &title, "pkcon", args.into_iter().map(String::from).collect(), Vec::new()))
-        }
+        "Flatpak" if flatpak_id(&app.id) => Ok(flatpak_removal_job(&title, &app.id, extra)),
+        "Arch" if manager == Manager::PackageKit && valid_package_name(&app.id) => Ok(packagekit_removal_job(&title, &app.id, extra)),
         "Arch" | "AUR / local" if valid_package_name(&app.id) => {
             Ok(job("pacman", &title, "pkexec", root_args(&["remove", if extra { "--unused" } else { "" }, &app.id]), Vec::new()))
         }
         _ => Err(format!("{} cannot be removed here", app.name)),
     }
+}
+
+fn flatpak_removal_job(title: &str, id: &str, unused_runtimes: bool) -> Value {
+    let script = if unused_runtimes {
+        "flatpak uninstall -y --noninteractive \"$1\" && flatpak uninstall -y --noninteractive --unused"
+    } else {
+        "flatpak uninstall -y --noninteractive \"$1\""
+    };
+    job("flatpak", title, "bash", ["-c", script, "howl-store-remove", id].map(String::from).to_vec(), Vec::new())
+}
+
+/// PackageKit asks for the password itself; --autoremove also removes the dependencies nothing else needs.
+fn packagekit_removal_job(title: &str, package: &str, unused_dependencies: bool) -> Value {
+    let mut args = vec!["remove", "-y", "--plain"];
+    if unused_dependencies {
+        args.push("--autoremove");
+    }
+    args.extend(["--", package]);
+    job("pacman", title, "pkcon", args.into_iter().map(String::from).collect(), Vec::new())
 }
 
 /// Removes the chosen orphan packages and their settings files in /etc. `None` when no valid name is left.
@@ -296,6 +347,8 @@ mod tests {
         assert_eq!((rows[0]["icon"].as_str().unwrap(), rows[1]["icon"].as_str().unwrap()), ("dolphin-icon", "org.kde.krita-icon"));
         assert_eq!((rows[3]["icon"].as_str().unwrap(), rows[4]["icon"].as_str().unwrap()), ("io.github.laskywolf.HowlStore", "package-x-generic"));
         assert_eq!(rows[1]["version"], "Version 5.3");
+        // Without an installed icon: the Flatpak's ID, a generic one for an AppImage
+        assert_eq!((rows[2]["icon"].as_str().unwrap(), update_rows(&sample(), &[], Family::Arch)[0]["icon"].as_str().unwrap()), ("application-x-executable", "org.kde.krita"));
         let together = arch_update_job(&["krita".into(), "qt6-base".into()]);
         assert_eq!((together["title"].as_str().unwrap(), together["lane"].as_str().unwrap()), ("Update krita and 1 more", "pacman"));
         assert_eq!(strings(&together["args"])[1..], ["update", "krita", "qt6-base"]);
