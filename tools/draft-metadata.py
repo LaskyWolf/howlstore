@@ -111,20 +111,27 @@ def upstream_text(homepage):
     return "\n".join(parser.chunks)[:TEXT_CAP], homepage, homepage
 
 
+def image_url(raw, base):
+    """The absolute URL of an image reference found in upstream text."""
+    # In a README, "/assets/x.png" means the repo root, not the host root.
+    if raw.startswith("/") and not raw.startswith("//") and base.endswith("/"):
+        return base + raw[1:]
+    return urllib.parse.urljoin(base, raw)
+
+
+def may_be_screenshot(url):
+    """Badges and SVG logos are never screenshots; only web addresses can be checked by a human."""
+    if not url.startswith(("https://", "http://")):
+        return False
+    path = urllib.parse.urlparse(url).path.lower()
+    return "shields.io" not in url and "badge" not in url.lower() and not path.endswith(".svg")
+
+
 def candidate_images(text, base, limit=6):
     found = re.findall(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)", text)
     found += re.findall(r"<img[^>]+src=[\"']([^\"']+)", text, re.IGNORECASE)
-    images = []
-    for raw in found:
-        # In a README, "/assets/x.png" means the repo root, not the host root.
-        repo_root = raw.startswith("/") and not raw.startswith("//") and base.endswith("/")
-        url = base + raw[1:] if repo_root else urllib.parse.urljoin(base, raw)
-        path = urllib.parse.urlparse(url).path.lower()
-        # Badges and SVG logos are never screenshots.
-        if not url.startswith(("https://", "http://")) or "shields.io" in url or "badge" in url.lower() or path.endswith(".svg"):
-            continue
-        if url not in images:
-            images.append(url)
+    urls = [image_url(raw, base) for raw in found]
+    images = list(dict.fromkeys(url for url in urls if may_be_screenshot(url)))  # dict keeps the first of duplicates, in order
     return images[:limit]
 
 
@@ -189,14 +196,11 @@ def component_xml(info, draft):
         description = ET.SubElement(component, "description")
         for paragraph in draft["description"]:
             ET.SubElement(description, "p").text = paragraph.strip()
-    if draft["categories"]:
-        categories = ET.SubElement(component, "categories")
-        for category in draft["categories"]:
-            ET.SubElement(categories, "category").text = category
-    if draft["keywords"]:
-        keywords = ET.SubElement(component, "keywords")
-        for keyword in draft["keywords"]:
-            ET.SubElement(keywords, "keyword").text = keyword
+    for group, item in (("categories", "category"), ("keywords", "keyword")):
+        if draft[group]:
+            parent = ET.SubElement(component, group)
+            for value in draft[group]:
+                ET.SubElement(parent, item).text = value
     if info.get("URL"):
         ET.SubElement(component, "url", type="homepage").text = info["URL"]
     ET.indent(component)
