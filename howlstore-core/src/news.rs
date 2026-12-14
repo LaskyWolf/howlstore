@@ -68,36 +68,7 @@ fn simplified(text: &str) -> String {
 /// `<br>` as a line break and pictures as U+FFFC. Follows what `QTextDocument::toPlainText` gives for the HTML feeds and
 /// AppStream use; tables and nested blocks are simpler here.
 pub fn plain_description(html: &str) -> String {
-    #[derive(Default)]
-    struct Text {
-        out: String,
-        open: bool, // the current block has content
-        brk: bool,  // a block ended or started since the last content
-        pre: bool,
-    }
-    impl Text {
-        fn content(&mut self) {
-            if self.brk && self.open {
-                self.out.push('\n');
-            }
-            self.brk = false;
-            self.open = true;
-        }
-        fn push(&mut self, text: &str) {
-            for c in html_escape::decode_html_entities(text).chars() {
-                if !self.pre && matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C') {
-                    if self.open && !self.brk && !self.out.ends_with([' ', '\n']) {
-                        self.out.push(' ');
-                    }
-                } else {
-                    self.content();
-                    self.out.push(if c == '\u{A0}' { ' ' } else { c });
-                }
-            }
-        }
-    }
-
-    let mut text = Text::default();
+    let mut text = PlainText::default();
     let mut rest = html;
     while let Some(at) = rest.find('<') {
         text.push(&rest[..at]);
@@ -106,55 +77,118 @@ pub fn plain_description(html: &str) -> String {
             rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
             continue;
         }
-        // Like Qt, every '<' opens a tag, up to the next '>' outside quotes.
-        let mut quote = None;
-        let end = rest
-            .char_indices()
-            .skip(1)
-            .find(|&(_, c)| match quote {
-                Some(q) => {
-                    if c == q {
-                        quote = None;
-                    }
-                    false
-                }
-                None if c == '"' || c == '\'' => {
-                    quote = Some(c);
-                    false
-                }
-                None => c == '>',
-            })
-            .map_or(rest.len(), |(i, _)| i + 1);
+        let end = tag_end(rest);
         let tag = rest[1..end].trim_start();
         rest = &rest[end..];
         let closing = tag.starts_with('/');
-        let name = tag.trim_start_matches('/').split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("").to_ascii_lowercase();
-        match name.as_str() {
-            "script" | "style" | "head" | "title" if !closing && !tag.ends_with('/') => {
-                let close = format!("</{name}");
-                rest = rest.to_ascii_lowercase().find(&close).map_or("", |at| rest[at..].find('>').map_or("", |end| &rest[at + end + 1..]));
-            }
-            "br" => {
-                text.content();
-                text.out.push('\n');
-            }
-            "img" => text.push("\u{FFFC}"),
-            "hr" => {
-                text.brk = true;
-                text.content();
-                text.brk = true;
-            }
-            "pre" => {
-                text.pre = !closing;
-                text.brk = true;
-            }
-            "p" | "div" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "center" | "table" | "tr"
-            | "td" | "th" => text.brk = true,
-            _ => {}
+        let name = tag_name(tag);
+        if HIDDEN.contains(&name.as_str()) && !closing && !tag.ends_with('/') {
+            rest = after_end_tag(rest, &name);
+        } else {
+            text.tag(&name, closing);
         }
     }
     text.push(rest);
     text.out
+}
+
+/// Elements whose content is never shown.
+const HIDDEN: [&str; 4] = ["script", "style", "head", "title"];
+
+/// Elements that start a block of their own.
+const BLOCKS: [&str; 20] = [
+    "p", "div", "ul", "ol", "li", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "center", "table", "tr", "td", "th",
+];
+
+/// The text [`plain_description`] is writing.
+#[derive(Default)]
+struct PlainText {
+    out: String,
+    /// The current block has content
+    open: bool,
+    /// A block ended or started since the last content
+    brk: bool,
+    /// Inside `<pre>`, where white space is kept
+    pre: bool,
+}
+
+impl PlainText {
+    /// Content follows: a new line first when a block ended since the last content.
+    fn content(&mut self) {
+        if self.brk && self.open {
+            self.out.push('\n');
+        }
+        self.brk = false;
+        self.open = true;
+    }
+
+    /// Text between tags, with its entities decoded.
+    fn push(&mut self, text: &str) {
+        for c in html_escape::decode_html_entities(text).chars() {
+            if !self.pre && matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C') {
+                self.space();
+            } else {
+                self.content();
+                self.out.push(if c == '\u{A0}' { ' ' } else { c });
+            }
+        }
+    }
+
+    /// White space outside `<pre>`: one space between words of the same block.
+    fn space(&mut self) {
+        if self.open && !self.brk && !self.out.ends_with([' ', '\n']) {
+            self.out.push(' ');
+        }
+    }
+
+    /// What a tag (other than a hidden element's start) does to the text.
+    fn tag(&mut self, name: &str, closing: bool) {
+        match name {
+            "br" => {
+                self.content();
+                self.out.push('\n');
+            }
+            "img" => self.push("\u{FFFC}"),
+            "hr" => {
+                self.brk = true;
+                self.content();
+                self.brk = true;
+            }
+            "pre" => {
+                self.pre = !closing;
+                self.brk = true;
+            }
+            _ if BLOCKS.contains(&name) => self.brk = true,
+            _ => {}
+        }
+    }
+}
+
+/// Like Qt, every '<' opens a tag, up to the next '>' outside quotes: the length of the tag `rest` starts with, or all
+/// of `rest` when the tag never ends.
+fn tag_end(rest: &str) -> usize {
+    let mut quote = None;
+    for (i, c) in rest.char_indices().skip(1) {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if quote.is_none() && c == '>' {
+            return i + 1;
+        }
+    }
+    rest.len()
+}
+
+/// A tag's element name in lower case: "p" for "/P class='x'".
+fn tag_name(tag: &str) -> String {
+    tag.trim_start_matches('/').split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// What follows the end tag of a hidden element named `name`; nothing when it is never closed.
+fn after_end_tag<'a>(rest: &'a str, name: &str) -> &'a str {
+    let Some(at) = rest.to_ascii_lowercase().find(&format!("</{name}")) else { return "" };
+    rest[at..].find('>').map_or("", |end| &rest[at + end + 1..])
 }
 
 /// The first picture in a piece of HTML.
@@ -190,16 +224,9 @@ pub fn news_topics<S: AsRef<str>>(source: &str, title: &str, summary: &str, feed
             rule("Apps", r"firefox|thunderbird|libreoffice|vlc|obs studio|gimp|krita|blender|chrome|browser|flatpak|appimage"),
         ]
     });
-    let by_source = match source {
-        "GamingOnLinux" => Some("Gaming"),
-        "KDE" => Some("Desktop"),
-        "Linux kernel" | "Arch Linux" | "CachyOS" | "Linux Mint" | "Fedora Magazine" | "OMG! Ubuntu" => Some("Linux"),
-        "Blender" | "Krita" | "Godot" | "LibreOffice" | "Flathub" => Some("Apps"),
-        _ => None,
-    };
     let categories: Vec<&str> = feed_categories.iter().map(AsRef::as_ref).collect();
     let text = format!("{title} {summary} {}", categories.join(" "));
-    let mut topics: Vec<&'static str> = by_source.into_iter().collect();
+    let mut topics: Vec<&'static str> = source_topic(source).into_iter().collect();
     for (topic, words) in RULES.iter() {
         if !topics.contains(topic) && words.is_match(&text) {
             topics.push(topic);
@@ -209,6 +236,17 @@ pub fn news_topics<S: AsRef<str>>(source: &str, title: &str, summary: &str, feed
         topics.push("Linux"); // Kernel, distributions and everything else
     }
     topics
+}
+
+/// The topic a source always writes about; `None` for general news sites.
+fn source_topic(source: &str) -> Option<&'static str> {
+    match source {
+        "GamingOnLinux" => Some("Gaming"),
+        "KDE" => Some("Desktop"),
+        "Linux kernel" | "Arch Linux" | "CachyOS" | "Linux Mint" | "Fedora Magazine" | "OMG! Ubuntu" => Some("Linux"),
+        "Blender" | "Krita" | "Godot" | "LibreOffice" | "Flathub" => Some("Apps"),
+        _ => None,
+    }
 }
 
 /// An RSS date ("Mon, 13 Oct 2025 12:00:00 +0000"); one without a zone is UTC, as Qt reads it.
@@ -263,72 +301,109 @@ fn short_summary(html: &str) -> String {
 /// `media:thumbnail` count. Items without a title or an http(s) link are dropped. The feed stops at the first XML error,
 /// keeping the items before it.
 pub fn parse_feed(xml: &[u8], source: &str, important: bool) -> Vec<NewsItem> {
-    static PICTURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.(jpe?g|png|webp)(\?|\n?\z)").unwrap());
     let mut reader = Reader::from_reader(xml);
-    let mut items = Vec::new();
-    let mut item = NewsItem::default();
-    let mut tags: Vec<String> = Vec::new();
-    let mut in_item = false;
-    loop {
-        let (element, empty) = match reader.read_event() {
-            Ok(Event::Start(e)) => (e, false),
-            Ok(Event::Empty(e)) => (e, true),
-            Ok(Event::End(e)) if e.local_name().as_ref() == b"item" => {
-                in_item = false;
-                items.extend(finish(std::mem::take(&mut item), &tags));
-                continue;
-            }
-            Ok(Event::Text(t)) if t.decode().is_err() => break,
-            Ok(Event::GeneralRef(r)) if entity(&r).is_none() => break,
-            Ok(Event::Eof) | Err(_) => break,
-            _ => continue,
-        };
-        if !attributes_ok(&element) {
+    let mut feed = Feed { source, important, items: Vec::new(), item: NewsItem::default(), tags: Vec::new(), in_item: false };
+    while let Some((element, empty)) = next_element(&mut reader, &mut feed) {
+        // Qt's reader stops the whole feed when an element's attributes or text are broken, or its text holds another element.
+        if !attributes_ok(&element) || feed.element(&mut reader, &element, empty).is_none() {
             break;
         }
-        let name = element.local_name();
-        // Qt's reader stops the whole feed when an element's text is broken or holds another element.
-        macro_rules! text {
-            () => {
-                match element_text(&mut reader, empty) {
-                    Some(text) => text,
-                    None => break,
-                }
-            };
+    }
+    feed.items
+}
+
+/// The next element the feed opens, and whether it is empty (`<x/>`); the end of an item finishes it. `None` at the
+/// end of the feed or where the XML breaks.
+fn next_element<'x>(reader: &mut Reader<&'x [u8]>, feed: &mut Feed) -> Option<(BytesStart<'x>, bool)> {
+    loop {
+        let event = reader.read_event();
+        if ends_feed(&event) {
+            return None;
         }
-        match name.as_ref() {
-            b"item" => {
-                in_item = true;
-                item = NewsItem { source: source.into(), important, ..Default::default() };
-                tags.clear();
-                if empty {
-                    in_item = false;
-                    items.extend(finish(std::mem::take(&mut item), &tags));
-                }
-            }
-            _ if !in_item => {}
-            b"category" => tags.push(simplified(&text!())),
-            b"title" => item.title = simplified(&text!()),
-            b"link" => item.url = text!().trim().into(),
-            b"description" => item.summary = text!(),
-            b"encoded" => {
-                let html = text!();
-                if item.image.is_empty() {
-                    item.image = first_image(&html);
-                }
-            }
-            b"enclosure" | b"content" | b"thumbnail" if item.image.is_empty() => {
-                let (url, kind, medium) = (attribute(&element, "url"), attribute(&element, "type"), attribute(&element, "medium"));
-                let picture = name.as_ref() == b"thumbnail" || kind.starts_with("image/") || medium == "image" || (kind.is_empty() && PICTURE.is_match(&url));
-                if picture && url.starts_with("http") {
-                    item.image = url;
-                }
-            }
-            b"pubDate" => item.date = rss_date(text!().trim()),
+        match event {
+            Ok(Event::Start(e)) => return Some((e, false)),
+            Ok(Event::Empty(e)) => return Some((e, true)),
+            Ok(Event::End(e)) if e.local_name().as_ref() == b"item" => feed.end_item(),
             _ => {}
         }
     }
-    items
+}
+
+/// The end of the file, broken XML, text that does not decode and unknown entities end the feed.
+fn ends_feed(event: &quick_xml::Result<Event>) -> bool {
+    match event {
+        Ok(Event::Text(t)) => t.decode().is_err(),
+        Ok(Event::GeneralRef(r)) => entity(r).is_none(),
+        Ok(Event::Eof) | Err(_) => true,
+        _ => false,
+    }
+}
+
+/// Elements whose text [`parse_feed`] reads into an item.
+const TEXT_FIELDS: [&[u8]; 6] = [b"category", b"title", b"link", b"description", b"encoded", b"pubDate"];
+
+/// A feed being read: the items so far, and the item being read with its feed categories (`tags`).
+struct Feed<'s> {
+    source: &'s str,
+    important: bool,
+    items: Vec<NewsItem>,
+    item: NewsItem,
+    tags: Vec<String>,
+    in_item: bool,
+}
+
+impl Feed<'_> {
+    fn start_item(&mut self, empty: bool) {
+        self.in_item = true;
+        self.item = NewsItem { source: self.source.into(), important: self.important, ..Default::default() };
+        self.tags.clear();
+        if empty {
+            self.end_item();
+        }
+    }
+
+    fn end_item(&mut self) {
+        self.in_item = false;
+        self.items.extend(finish(std::mem::take(&mut self.item), &self.tags));
+    }
+
+    /// Reads an element just opened. `None` when its text is broken or holds another element.
+    fn element(&mut self, reader: &mut Reader<&[u8]>, element: &BytesStart, empty: bool) -> Option<()> {
+        let name = element.local_name();
+        match name.as_ref() {
+            b"item" => self.start_item(empty),
+            _ if !self.in_item => {}
+            b"enclosure" | b"content" | b"thumbnail" if self.item.image.is_empty() => self.media(element),
+            field if TEXT_FIELDS.contains(&field) => self.text_field(field, element_text(reader, empty)?),
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn text_field(&mut self, name: &[u8], text: String) {
+        let item = &mut self.item;
+        match name {
+            b"category" => self.tags.push(simplified(&text)),
+            b"title" => item.title = simplified(&text),
+            b"link" => item.url = text.trim().into(),
+            b"description" => item.summary = text,
+            b"encoded" if item.image.is_empty() => item.image = first_image(&text),
+            b"pubDate" => item.date = rss_date(text.trim()),
+            _ => {}
+        }
+    }
+
+    /// The picture of a media element becomes the item's image: a thumbnail, or an enclosure or media content that is
+    /// an image by its type, its medium or (without a type) its file name.
+    fn media(&mut self, element: &BytesStart) {
+        static PICTURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.(jpe?g|png|webp)(\?|\n?\z)").unwrap());
+        let (url, kind, medium) = (attribute(element, "url"), attribute(element, "type"), attribute(element, "medium"));
+        let thumbnail = element.local_name().as_ref() == b"thumbnail";
+        let picture = thumbnail || kind.starts_with("image/") || medium == "image" || (kind.is_empty() && PICTURE.is_match(&url));
+        if picture && url.starts_with("http") {
+            self.item.image = url;
+        }
+    }
 }
 
 fn finish(mut item: NewsItem, tags: &[String]) -> Option<NewsItem> {
@@ -474,6 +549,19 @@ mod tests {
             false,
         );
         assert_eq!(feed[0].image, "https://x.org/wp-content/uploads/p.webp");
+    }
+
+    #[test]
+    fn media_pictures_and_elements_inside_text() {
+        let feed = parse_feed(
+            br#"<rss><item><title>A</title><link>https://x.org/a</link><enclosure url="https://x.org/s.mp3" type="audio/mpeg"/><enclosure url="https://x.org/e.jpg"/></item>
+            <item><title>B</title><link>https://x.org/b</link><media:thumbnail url="https://x.org/t"/></item>
+            <item><title><b>C</b></title><link>https://x.org/c</link></item><item><title>D</title><link>https://x.org/d</link></item></rss>"#,
+            "LWN.net",
+            false,
+        );
+        let images: Vec<&str> = feed.iter().map(|item| item.image.as_str()).collect();
+        assert_eq!(images, ["https://x.org/e.jpg", "https://x.org/t"]); // C holds an element in its title: the feed stops there
     }
 
     #[test]
