@@ -15,7 +15,8 @@ pub mod qobject {
         #[qml_element]
         /// Downloading or reading build files
         #[qproperty(bool, busy)]
-        /// JSON {who, facts, flags: [...], text, needs: [...]} of the package to approve; empty when nothing waits
+        /// JSON {who, facts, flags: [{level, text}], text, needs: [...]} of the package to approve; empty when nothing waits.
+        /// `level` is "danger", "warning" or "note"; flags come most serious first.
         #[qproperty(QString, review)]
         type AurReview = super::AurReviewRust;
 
@@ -50,7 +51,7 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use howlstore_core::aur::{aur_build_order, aur_build_script, chroot_pacman_conf, dependency_name, srcinfo_dependencies};
-use howlstore_core::review::{load_reviewed, review_flags, review_unchanged, save_reviewed, AurInfo, ReviewSnapshot};
+use howlstore_core::review::{load_reviewed, review_flags, review_unchanged, save_reviewed, sort_flags, AurInfo, Flag, Level, ReviewSnapshot};
 use howlstore_system::activity::find_executable;
 use howlstore_system::aur_remote::{aur_info, missing_from_repos, prepare_aur, PreparedReview};
 use howlstore_system::{command, paths, update_check::System};
@@ -116,6 +117,31 @@ fn facts(info: &AurInfo) -> String {
     lines.join("\n")
 }
 
+/// A package younger than this has had little time to be looked at by others.
+const NEW_PACKAGE_DAYS: i64 = 14;
+
+/// Flags from what the AUR knows about the package: nobody maintains it, it is flagged out of date, or it is brand new.
+/// `now`: seconds since the Unix epoch.
+fn info_flags(info: &AurInfo, now: i64) -> Vec<Flag> {
+    let mut flags = Vec::new();
+    if info.maintainer.is_empty() {
+        flags.push(Flag::new(Level::Warning, "No one maintains this package (orphaned): nobody checks changes to it.".into()));
+    }
+    if let Some(d) = date(info.out_of_date) {
+        flags.push(Flag::new(Level::Note, format!("Flagged out of date on {d}: it may build an old version.")));
+    }
+    if let Some(first) = info.first_submitted.filter(|first| now - first < NEW_PACKAGE_DAYS * 86_400) {
+        let text =
+            format!("First submitted on {}, less than {NEW_PACKAGE_DAYS} days ago: few people have looked at it yet.", date(Some(first)).unwrap_or_default());
+        flags.push(Flag::new(Level::Warning, text));
+    }
+    flags
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
 /// `diff -u` of two texts; empty when they are the same or diff is missing.
 fn unified_diff(old: &str, new: &str) -> String {
     let Ok(dir) = tempfile::tempdir() else { return String::new() };
@@ -147,7 +173,9 @@ fn prepare(name: &str, who: &str, failure: &str) -> Result<(Current, serde_json:
         },
         _ => prepared.recipe.clone(),
     };
-    let flags = review_flags(&prepared.recipe, &info.url);
+    let mut flags = info_flags(&info, now());
+    flags.extend(review_flags(&prepared.recipe, &info.url));
+    sort_flags(&mut flags);
     let shown = json!({ "who": who, "facts": facts(&info), "flags": flags, "text": text, "needs": aur_names });
     Ok((Current { name: name.to_string(), base: info.base, prepared, aur_names }, shown))
 }
@@ -180,7 +208,8 @@ impl qobject::AurReview {
             }
             let _ = thread.queue(move |mut review| {
                 review.as_mut().set_busy(false);
-                if !roots.is_empty() {  // Development packages without new commits leave nothing to do
+                if !roots.is_empty() {
+                    // Development packages without new commits leave nothing to do
                     review.begin(roots, "AUR packages".into(), false, true);
                 }
             });
@@ -347,4 +376,23 @@ fn build_spec(plan: &Plan) -> Result<serde_json::Value, (String, String)> {
         "stepMarkers": ["", "Retrieving sources", "Making package", "Installing package"],
         "rootSteps": root_steps,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_from_aur_info() {
+        let day = 86_400;
+        let now = 1_800_000_000;
+        let fine = AurInfo { maintainer: "someone".into(), first_submitted: Some(now - 400 * day), ..AurInfo::default() };
+        assert!(info_flags(&fine, now).is_empty());
+        let risky = AurInfo { out_of_date: Some(now - day), first_submitted: Some(now - 3 * day), ..AurInfo::default() };
+        let levels: Vec<Level> = info_flags(&risky, now).iter().map(|flag| flag.level).collect();
+        assert_eq!(levels, [Level::Warning, Level::Note, Level::Warning]);
+        assert!(info_flags(&risky, now)[2].text.starts_with("First submitted on 2027-01-12, less than 14 days ago"));
+        // A package without a submission date is not called new.
+        assert_eq!(info_flags(&AurInfo { maintainer: "someone".into(), ..AurInfo::default() }, now), []);
+    }
 }
