@@ -98,6 +98,11 @@ pub mod qobject {
         #[qinvokable]
         fn launch(self: &Catalog, key: &QString) -> QString;
 
+        /// Asks before an install from the repositories that brings other packages along: the question's text, or ""
+        /// when there is nothing to ask. `label`: the source chooser's text, "" for the default source.
+        #[qinvokable]
+        fn install_question(self: &Catalog, key: &QString, label: &QString) -> QString;
+
         /// The operation that adds Flathub for this user ({lane, spec} as JSON).
         #[qinvokable]
         fn add_flathub_job(self: &Catalog) -> QString;
@@ -120,6 +125,7 @@ use howlstore_core::leftovers::{delete_leftover, find_leftovers, flatpak_data, f
 use howlstore_core::news::plain_description;
 use howlstore_system::appstream::{flatpak_lists_checked, Language};
 use howlstore_system::catalogue::{self, flatpak_remotes};
+use howlstore_system::preview;
 use howlstore_system::rankings::{load_rankings, ratings};
 use howlstore_system::update_check::{Sources, System};
 use howlstore_system::{http, installed, paths};
@@ -795,7 +801,12 @@ impl qobject::Catalog {
                 })
             })
             .collect();
-        let option = if flatpak { "Also remove runtimes no other app uses" } else { "Also remove dependencies nothing else needs" };
+        let option = if flatpak {
+            "Also remove runtimes no other app uses".to_string()
+        } else {
+            let manager = howlstore_system::system::current().manager;
+            preview::unused_option(&System, &package.name, manager).unwrap_or_else(|| "Also remove dependencies nothing else needs".into())
+        };
         QString::from(&json!({ "name": app.name, "option": option, "leftovers": leftovers }).to_string())
     }
 
@@ -813,6 +824,18 @@ impl qobject::Catalog {
         }
         let home = paths::home();
         list.iter().filter(|path| delete_leftover(&home, path)).count() as i32
+    }
+
+    // ponytail: pacman -Sp runs on the window's thread (a few hundred ms); move it to a thread if it ever feels slow.
+    fn install_question(&self, key: &QString, label: &QString) -> QString {
+        let this = &self.rust().now;
+        let Some(app) = this.app(&key.to_string()) else { return QString::default() };
+        match choose_package(&app.packages, &label.to_string()) {
+            Some(package) if package.source == Source::Repo => {
+                QString::from(&preview::install_question(&System, &package.name, howlstore_system::system::current().manager))
+            }
+            _ => QString::default(),
+        }
     }
 
     fn add_flathub_job(&self) -> QString {
