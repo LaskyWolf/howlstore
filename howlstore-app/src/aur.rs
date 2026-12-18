@@ -198,9 +198,8 @@ impl qobject::AurReview {
         std::thread::spawn(move || {
             let mut roots: Vec<String> = names.into_iter().filter(|n| howlstore_core::packages::valid_package_name(n)).collect();
             if devel {
-                // paru asks each development package's project for new commits; their version alone does not change
-                let out = command::run("paru", &["-Qua", "--devel"], Duration::from_secs(300));
-                for entry in howlstore_core::updates::parse_arch_updates(&out.stdout, "AUR") {
+                // Each development package's project is asked for new commits; their version alone does not change
+                for entry in howlstore_system::update_check::devel_updates(&howlstore_system::update_check::System) {
                     if !roots.contains(&entry.id) {
                         roots.push(entry.id);
                     }
