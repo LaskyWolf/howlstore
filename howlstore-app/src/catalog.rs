@@ -238,6 +238,8 @@ fn read_sources(download: bool) -> Loaded {
 struct Installed {
     /// pacman -Qqn
     native: HashSet<String>,
+    /// pacman -Qqm: AUR and local packages, with or without a menu entry
+    foreign: HashSet<String>,
     /// (id, source, launcher) of the Installed page's rows
     rows: Vec<(String, String, String)>,
     /// The rows themselves, for the page of an app the catalogue does not list
@@ -253,6 +255,7 @@ impl Installed {
     fn has(&self, package: &Package) -> bool {
         match package.source {
             Source::Repo => self.native.contains(&package.name),
+            Source::Aur => self.foreign.contains(&package.name) || self.row(package).is_some(),
             _ => self.row(package).is_some(),
         }
     }
@@ -563,10 +566,10 @@ impl qobject::Catalog {
         self.as_mut().rust_mut().installed_text = text;
         let thread = self.qt_thread();
         std::thread::spawn(move || {
-            let out = System.run("pacman", &["-Qqn"]);
-            let native = out.stdout.lines().map(str::to_string).collect();
+            let names = |flag| System.run("pacman", &[flag]).stdout.lines().map(str::to_string).collect();
+            let (native, foreign) = (names("-Qqn"), names("-Qqm"));
             let _ = thread.queue(move |mut catalog| {
-                catalog.as_mut().rust_mut().now.installed = Arc::new(Installed { native, rows, apps });
+                catalog.as_mut().rust_mut().now.installed = Arc::new(Installed { native, foreign, rows, apps });
                 catalog.bump();
             });
         });
@@ -913,6 +916,15 @@ mod tests {
             assert_eq!(installed_key(&apps, id, source).as_deref(), Some("org.kde.krita"), "{id} {source}");
         }
         assert_eq!(installed_key(&apps, "krita", "Flatpak"), None);
+    }
+
+    #[test]
+    fn aur_packages_without_a_launcher_count_as_installed() {
+        let installed = Installed { foreign: ["linux-wallpaperengine-git".to_string()].into(), ..Default::default() };
+        assert!(installed.has(&Package::new(Source::Aur, "linux-wallpaperengine-git", "aur", "1")));
+        assert!(!installed.has(&Package::new(Source::Aur, "paru", "aur", "1")));
+        // A repo package of the same name is a different package: pacman -Qqn decides that one
+        assert!(!installed.has(&Package::new(Source::Repo, "linux-wallpaperengine-git", "extra", "1")));
     }
 
     #[test]
