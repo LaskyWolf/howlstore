@@ -19,6 +19,8 @@ pub mod qobject {
         #[qproperty(QString, problems)]
         /// The system's app catalogue is missing: repository apps have no icons or descriptions
         #[qproperty(bool, metadata_missing)]
+        /// Flatpak is installed but has no app source at all, so no Flatpak app can be found
+        #[qproperty(bool, flathub_missing)]
         /// The rankings come from the saved copy
         #[qproperty(bool, offline)]
         /// Why the last refresh did not bring everything up to date; empty when it did
@@ -96,6 +98,10 @@ pub mod qobject {
         #[qinvokable]
         fn launch(self: &Catalog, key: &QString) -> QString;
 
+        /// The operation that adds Flathub for this user ({lane, spec} as JSON).
+        #[qinvokable]
+        fn add_flathub_job(self: &Catalog) -> QString;
+
         /// KDE's animation speed (kdeglobals [KDE] AnimationDurationFactor, 0 = no animations): page motions scale by it.
         #[qinvokable]
         fn animation_factor(self: &Catalog) -> f64;
@@ -108,7 +114,7 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use howlstore_core::catalog::{app_score, category_group, rank_search, read_aur_cache, CatalogApp, MetadataOrigin, Package, Rankings, Ratings, Source};
-use howlstore_core::install_specs::{choose_package, flatpak_permissions, install_job, package_label, readable_description, remove_job};
+use howlstore_core::install_specs::{add_flathub_job, choose_package, flatpak_permissions, install_job, package_label, readable_description, remove_job};
 use howlstore_core::jobs::JobSpec;
 use howlstore_core::leftovers::{delete_leftover, find_leftovers, flatpak_data, format_size};
 use howlstore_core::news::plain_description;
@@ -200,6 +206,7 @@ struct Loaded {
     /// The sources that could not be read
     failed: Vec<&'static str>,
     metadata_missing: bool,
+    flathub_missing: bool,
     problems: String,
     refresh_problem: &'static str,
 }
@@ -217,17 +224,19 @@ fn read_sources(download: bool) -> Loaded {
     }
     let (rankings, (found, problems), remotes) = std::thread::scope(|scope| {
         let rankings = scope.spawn(|| load_rankings(&System, &cache));
-        let remotes = scope.spawn(|| flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default());
+        let remotes = scope.spawn(|| flatpak_remotes(&System));
         let found = catalogue::load(&System, &cache, &Language::from_environment());
-        (rankings.join().unwrap_or_default(), found, remotes.join().unwrap_or_default())
+        (rankings.join().unwrap_or_default(), found, remotes.join().unwrap_or_else(|_| Err(String::new())))
     });
     // The AUR cache is written by the load above
     let zero_vote: HashMap<String, String> =
         read_aur_cache(&cache.join("aur.bin")).unwrap_or_default().into_iter().filter(|e| !e.detailed()).map(|e| (e.name, e.version)).collect();
     Loaded {
-        data: Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes), rankings),
+        data: Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes.clone().map(|(_, system)| system).unwrap_or_default()), rankings),
         failed: found.failed,
         metadata_missing: found.os_metadata_missing,
+        // An error means Flatpak itself is missing: adding Flathub would not help then
+        flathub_missing: remotes.as_ref().is_ok_and(|(user, system)| user.is_empty() && system.is_empty()),
         problems: problems.join("\n"),
         refresh_problem,
     }
@@ -274,6 +283,7 @@ pub struct CatalogRust {
     ready: bool,
     problems: QString,
     metadata_missing: bool,
+    flathub_missing: bool,
     offline: bool,
     refresh_problem: QString,
     revision: i32,
@@ -543,6 +553,7 @@ impl qobject::Catalog {
             self.as_mut().rust_mut().now.data = Arc::new(loaded.data);
             self.as_mut().rust_mut().failed = loaded.failed;
             self.as_mut().set_metadata_missing(loaded.metadata_missing);
+            self.as_mut().set_flathub_missing(loaded.flathub_missing);
             self.as_mut().set_offline(offline);
             self.as_mut().set_ready(true);
             self.as_mut().bump();
@@ -802,6 +813,10 @@ impl qobject::Catalog {
         }
         let home = paths::home();
         list.iter().filter(|path| delete_leftover(&home, path)).count() as i32
+    }
+
+    fn add_flathub_job(&self) -> QString {
+        QString::from(&spec_json("flatpak", &add_flathub_job()).to_string())
     }
 
     fn launch(&self, key: &QString) -> QString {

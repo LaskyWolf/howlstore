@@ -99,6 +99,16 @@ pub fn remove_job(name: &str, package: &Package, remove_unused: bool, manager: M
     Ok(("pacman", JobSpec { title, program: "pkexec".into(), args, ..Default::default() }))
 }
 
+/// Flathub's repository file, which `flatpak remote-add` reads.
+pub const FLATHUB_REPO: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
+
+/// Adds Flathub for this user and downloads its app list, so its apps appear in the catalogue.
+pub fn add_flathub_job() -> JobSpec {
+    let script = "flatpak remote-add --user --if-not-exists flathub \"$1\" && flatpak update --user --appstream";
+    let args = ["-c", script, "howl-store-flathub", FLATHUB_REPO].map(String::from).to_vec();
+    JobSpec { title: "Add Flathub".into(), program: "bash".into(), args, ..Default::default() }
+}
+
 /// AppStream markup as plain paragraphs, without Flathub's packaging disclaimers. The summary when nothing is left.
 pub fn readable_description(app: &CatalogApp) -> String {
     let text = plain_description(&app.description);
@@ -277,6 +287,22 @@ mod tests {
                 ("preferences-desktop-peripherals", "Can use all devices, such as webcams and game controllers"),
                 ("preferences-system-windows", "Uses X11, which lets apps see other windows"),
             ]
+        );
+    }
+
+    #[test]
+    fn add_flathub_adds_the_user_remote_then_its_app_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let flatpak = dir.path().join("flatpak");
+        std::fs::write(&flatpak, format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display())).unwrap();
+        std::fs::set_permissions(&flatpak, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let job = add_flathub_job();
+        let status = std::process::Command::new(&job.program).args(&job.args).env("PATH", format!("{}:/usr/bin", dir.path().display())).status().unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("remote-add --user --if-not-exists flathub {FLATHUB_REPO}\nupdate --user --appstream\n")
         );
     }
 }

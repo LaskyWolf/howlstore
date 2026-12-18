@@ -231,6 +231,36 @@ Item {
                 Layout.fillWidth: true
             }
 
+            RowLayout {  // Flatpak without any app source: one click adds Flathub for this user
+                id: flathubNotice
+                property int job: 0
+                visible: explore.catalog.flathubMissing
+                spacing: 12
+                Layout.fillWidth: true
+                Label {
+                    text: "Flatpak has no app source yet, so no Flatpak apps can be found."
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                Button {
+                    text: flathubNotice.job > 0 ? "Adding Flathub…" : "Add Flathub"
+                    icon.name: "list-add"
+                    enabled: flathubNotice.job === 0
+                    onClicked: {
+                        const op = JSON.parse(explore.catalog.addFlathubJob())
+                        flathubNotice.job = explore.window.queueJob(op.lane, op.spec)
+                    }
+                }
+                Connections {
+                    target: store
+                    function onJobEnded(id, code) {
+                        if (id !== flathubNotice.job) return
+                        flathubNotice.job = 0
+                        if (code === 0) explore.catalog.load()  // Brings in the new app list
+                    }
+                }
+            }
+
             // ── Featured carousel: whole-click slides that spring sideways ──
             Item {
                 id: carousel

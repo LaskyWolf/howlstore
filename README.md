@@ -139,7 +139,7 @@ cargo run --release -p howlstore-app
 
 QML files are compiled into the program, so run `cargo run` again after editing them. The tests run the generated scripts and the root helper with stand-ins for pkexec, pacman, flatpak, systemctl and curl, so they change nothing on the system. A debug build that is not installed runs the root helper from `packaging/`, and Plasma shows the generic pkexec password dialog instead of HowlStore's; a release build only uses the installed one. The 10-minute unlock works only for the installed store and keeper; a build from the source tree asks at each step.
 
-If no Flatpak catalogue is available, configure a remote and restart the store:
+If Flatpak has no app source, Explore shows an **Add Flathub** button, which runs these two commands for your user. By hand:
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
