@@ -629,7 +629,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "howlstore-app"
-version = "2.1.3"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "cxx",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "howlstore-core"
-version = "2.1.3"
+version = "2.2.0"
 dependencies = [
  "backhand",
  "chrono",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "howlstore-system"
-version = "2.1.3"
+version = "2.2.0"
 dependencies = [
  "flate2",
  "hex",

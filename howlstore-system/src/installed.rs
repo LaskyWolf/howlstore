@@ -51,15 +51,18 @@ static OWNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.+) is owned by 
 /// Which package owns each launcher file, as (package, version).
 type Owners = HashMap<String, (String, String)>;
 
+/// Foreign (AUR or local) packages with their versions.
+type Foreign = BTreeMap<String, String>;
+
 /// pacman: repository packages, foreign (AUR or local) packages, and the owner of each launcher in one call.
-fn pacman_packages(sources: &dyn Sources, files: &[&str], problems: &mut Vec<String>) -> (HashSet<String>, HashSet<String>, Owners) {
+fn pacman_packages(sources: &dyn Sources, files: &[&str], problems: &mut Vec<String>) -> (HashSet<String>, Foreign, Owners) {
     let native = sources.run("pacman", &["-Qqn"]);
     let native = if native.ok() { native.stdout.lines().map(str::to_string).collect() } else { HashSet::new() };
-    let foreign_out = sources.run("pacman", &["-Qqm"]);
+    let foreign_out = sources.run("pacman", &["-Qm"]);
     if !foreign_out.ok() && !foreign_out.stderr.trim().is_empty() {
         problems.push(format!("Cannot list foreign Arch packages: {}", foreign_out.stderr.trim()));
     }
-    let foreign = foreign_out.stdout.lines().map(|l| l.trim().to_string()).collect();
+    let foreign = foreign_out.stdout.lines().filter_map(|l| l.trim().split_once(' ')).map(|(n, v)| (n.to_string(), v.to_string())).collect();
     // Files no package owns make pacman print an error, which is fine
     let mut owners = Owners::new();
     if !files.is_empty() {
@@ -154,16 +157,16 @@ fn flatpak_app(line: &str) -> Option<App> {
 }
 
 /// The system's packages: repository packages, foreign packages (Arch only) and the owner of each launcher in `files`.
-fn system_packages(sources: &dyn Sources, files: &[&str], family: Family, problems: &mut Vec<String>) -> (HashSet<String>, HashSet<String>, Owners) {
+fn system_packages(sources: &dyn Sources, files: &[&str], family: Family, problems: &mut Vec<String>) -> (HashSet<String>, Foreign, Owners) {
     match family {
         Family::Arch => pacman_packages(sources, files, problems),
         Family::Rpm => {
             let (native, owners) = rpm_packages(sources, files);
-            (native, HashSet::new(), owners)
+            (native, Foreign::new(), owners)
         }
         Family::Deb => {
             let (native, owners) = deb_packages(sources, files);
-            (native, HashSet::new(), owners)
+            (native, Foreign::new(), owners)
         }
         Family::Other => Default::default(),
     }
@@ -197,14 +200,14 @@ fn loose_app(launcher: &Launcher, home_text: &str) -> App {
 }
 
 /// One row for a package: a single launcher gives its name and comment, several give the package name.
-fn package_app(package: &str, group: &[&Launcher], owners: &Owners, foreign: &HashSet<String>) -> App {
+fn package_app(package: &str, group: &[&Launcher], owners: &Owners, foreign: &Foreign) -> App {
     let first = group[0];
     let single = group.len() == 1;
     App {
         id: package.into(),
         version: owners[&first.path].1.clone(),
         scope: "system".into(),
-        source: if foreign.contains(package) { "AUR / local" } else { "Arch" }.into(), // "Arch": the system's repositories
+        source: if foreign.contains_key(package) { "AUR / local" } else { "Arch" }.into(), // "Arch": the system's repositories
         name: if single { first.name.clone() } else { package.into() },
         summary: if single { first.comment.clone() } else { String::new() },
         icon: icon_or(first, "package-x-generic"),
@@ -237,6 +240,18 @@ pub fn load_installed(sources: &dyn Sources, launchers: &[Launcher], data_root: 
         }
     }
     apps.extend(by_package.iter().map(|(package, group)| package_app(package, group, &owners, &foreign)));
+    // AUR and local packages without a menu entry (libraries, tools, dependencies) still get a row, so they can be found
+    // and removed. Repository packages without one do not: there are hundreds.
+    let without_launcher = foreign.iter().filter(|(name, _)| !by_package.contains_key(name.as_str()));
+    apps.extend(without_launcher.map(|(name, version)| App {
+        id: name.clone(),
+        version: version.clone(),
+        scope: "system".into(),
+        source: "AUR / local".into(),
+        name: name.clone(),
+        icon: "package-x-generic".into(),
+        ..Default::default()
+    }));
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
     Installed { apps, native, problems }
 }
@@ -321,7 +336,7 @@ mod tests {
             let stdout = match (program, args.first().copied()) {
                 ("flatpak", _) => "org.kde.krita\tKrita\t5.2\tflathub\tsystem\tstable\n",
                 ("pacman", Some("-Qqn")) => "dolphin\nkcalc\n",
-                ("pacman", Some("-Qqm")) => "yay\n",
+                ("pacman", Some("-Qm")) => "yay 12-1\nlinux-wallpaperengine-git r627-1\n",
                 ("pacman", Some("-Qo")) => {
                     "/usr/share/applications/a.desktop is owned by kdegames 1-1\n/usr/share/applications/b.desktop is owned by kdegames 1-1\n/usr/share/applications/yay.desktop is owned by yay 12-1\n"
                 }
@@ -441,11 +456,15 @@ mod tests {
         ];
         let installed = load_installed(&Fake, &launchers, data.path(), Path::new("/home/me"), Family::Arch);
         let rows: Vec<(&str, &str)> = installed.apps.iter().map(|a| (a.id.as_str(), a.source.as_str())).collect();
-        assert_eq!(rows, [("kdegames", "Arch"), ("org.kde.krita", "Flatpak"), ("tool", "AppImage"), ("yay", "AUR / local")]);
+        assert_eq!(
+            rows,
+            [("kdegames", "Arch"), ("org.kde.krita", "Flatpak"), ("linux-wallpaperengine-git", "AUR / local"), ("tool", "AppImage"), ("yay", "AUR / local")]
+        );
+        assert_eq!(installed.apps[2].version, "r627-1"); // No launcher, still listed
         let krita = &installed.apps[1];
         assert_eq!((krita.summary.as_str(), krita.icon.as_str()), ("org.kde.krita app", "org.kde.krita"));
         assert_eq!((installed.apps[0].name.as_str(), installed.apps[0].version.as_str()), ("kdegames", "1-1")); // Two launchers: the package name
-        assert_eq!((installed.apps[2].path.as_str(), installed.apps[2].scope.as_str()), ("/home/me/Tool.AppImage", "user"));
+        assert_eq!((installed.apps[3].path.as_str(), installed.apps[3].scope.as_str()), ("/home/me/Tool.AppImage", "user"));
         assert!(installed.native.contains("kcalc") && installed.problems.is_empty());
     }
 
@@ -454,7 +473,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let copy = "/home/me/.local/share/applications/org.kde.krita.desktop";
         let installed = load_installed(&Fake, &[launcher("org.kde.krita", copy, "flatpak run org.kde.krita", false)], data.path(), Path::new("/home/me"), Family::Arch);
-        let rows: Vec<(&str, &str, &str)> = installed.apps.iter().map(|a| (a.id.as_str(), a.source.as_str(), a.launcher.as_str())).collect();
+        let rows: Vec<(&str, &str, &str)> = installed.apps.iter().filter(|a| a.source == "Flatpak").map(|a| (a.id.as_str(), a.source.as_str(), a.launcher.as_str())).collect();
         assert_eq!(rows, [("org.kde.krita", "Flatpak", copy)]);
     }
 }

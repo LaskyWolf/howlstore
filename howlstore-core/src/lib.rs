@@ -15,6 +15,7 @@ pub mod leftovers;
 pub mod merge;
 pub mod news;
 pub mod packages;
+pub mod preview;
 pub mod queue;
 pub mod review;
 pub mod system_specs;

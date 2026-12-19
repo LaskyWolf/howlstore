@@ -12,6 +12,7 @@ pub mod installed;
 pub mod keeper;
 pub mod news;
 pub mod paths;
+pub mod preview;
 pub mod rankings;
 pub mod system;
 pub mod update_check;

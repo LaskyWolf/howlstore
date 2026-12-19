@@ -32,6 +32,9 @@ QtObject {
             if (problem) window.dialogs.warning("Cannot open " + app.name, problem)
             return
         }
+        // A repository install that brings other packages along says which, and how much it downloads, first
+        const question = catalog.installQuestion(app.key, source ?? "")
+        if (question !== "" && !window.dialogs.question("Install " + app.name + "?", question)) return
         run(app.key, "Install", source ?? "", false, app.icon)
     }
 

@@ -108,7 +108,8 @@ built=(); mains=(); deps=()
 for item; do
   name=${item%%$'\t'*}; cd "${item#*$'\t'}" || exit
   extra=(); for p in "${built[@]}"; do extra+=(-I "$p"); done
-  makechrootpkg -r "$root" "${extra[@]}" || exit
+  # -c: a fresh working copy of the updated chroot, so the build never installs from stale package lists
+  makechrootpkg -r "$root" -c "${extra[@]}" || exit
   found=; for f in ./*.pkg.tar.*; do case "$f" in *.sig) continue;; esac; [ "$(pacman -Qpq "$f")" = "$name" ] && found=$f; done
   [ -n "$found" ] || { echo "No built package named $name"; exit 1; }
   file=$(realpath "$found"); built+=("$file")
@@ -289,7 +290,7 @@ mod tests {
         let (code, log) = s.build("--needed", std::slice::from_ref(&foo), false);
         assert_eq!(code, 0);
         assert!(log.contains("base-devel") && !log.contains("arch-nspawn"));
-        assert!(at(&log, &format!("mkarchroot -C {chroot}/pacman.conf")) < at(&log, &format!("makechrootpkg foo -r {chroot}")));
+        assert!(at(&log, &format!("mkarchroot -C {chroot}/pacman.conf")) < at(&log, &format!("makechrootpkg foo -r {chroot} -c")));
         assert!(at(&log, "makechrootpkg") < at(&log, &format!("pkexec howlstore-root install-files --needed {work}/foo/foo-1-1-x86_64.pkg.tar.zst\n")));
 
         // The chroot exists now: it is updated, not created
@@ -301,15 +302,15 @@ mod tests {
         // An AUR dependency is built first, is seen by the next build, and is installed as a dependency before the package itself
         let (code, log) = s.build("--needed", &[dep.clone(), foo.clone()], false);
         assert!(code == 0 && at(&log, "makechrootpkg dep") < at(&log, "makechrootpkg foo"));
-        assert!(log.contains(&format!("makechrootpkg foo -r {chroot} -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
-        assert!(!log.contains(&format!("makechrootpkg dep -r {chroot} -I")));
+        assert!(log.contains(&format!("makechrootpkg foo -r {chroot} -c -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
+        assert!(!log.contains(&format!("makechrootpkg dep -r {chroot} -c -I")));
         assert!(log.contains(&format!(
             "pkexec howlstore-root install-files --needed {work}/foo/foo-1-1-x86_64.pkg.tar.zst --deps {work}/dep/dep-1-1-x86_64.pkg.tar.zst"
         )));
 
         // Updates: every package asked for is installed as itself, and one that needs another sees it in its build
         let (code, log) = s.build_targets("foo dep", "--needed", &[dep.clone(), foo.clone()], false);
-        assert!(code == 0 && log.contains(&format!("makechrootpkg foo -r {chroot} -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
+        assert!(code == 0 && log.contains(&format!("makechrootpkg foo -r {chroot} -c -I {work}/dep/dep-1-1-x86_64.pkg.tar.zst")));
         assert!(log
             .contains(&format!("pkexec howlstore-root install-files --needed {work}/dep/dep-1-1-x86_64.pkg.tar.zst {work}/foo/foo-1-1-x86_64.pkg.tar.zst\n")));
 

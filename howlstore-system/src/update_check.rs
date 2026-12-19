@@ -5,7 +5,7 @@ use crate::command::{self, Output};
 use crate::http;
 use howlstore_core::appimage::{self, UpdateInfo};
 use howlstore_core::distro::{Distro, Family, Manager};
-use howlstore_core::updates::{parse_arch_updates, parse_required_by, update_together, parse_flatpak_updates, parse_pkcon, parse_self_update, release_package, UpdateEntry};
+use howlstore_core::updates::{parse_arch_updates, parse_required_by, update_together, parse_flatpak_updates, parse_pkcon, parse_self_update, release_package, srcinfo_git_source, vcs_commit, UpdateEntry};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -151,10 +151,39 @@ fn aur_updates(sources: &dyn Sources, distro: &Distro) -> Vec<UpdateEntry> {
         return Vec::new();
     }
     let out = sources.run("paru", &["-Qua"]);
-    if !out.ok() {
-        return Vec::new();
-    }
-    parse_arch_updates(&out.stdout, "AUR")
+    let mut found = if out.ok() { parse_arch_updates(&out.stdout, "AUR") } else { Vec::new() };
+    found.extend(devel_updates(sources).into_iter().filter(|d| !out.stdout.lines().any(|l| l.split(' ').next() == Some(d.id.as_str()))));
+    found
+}
+
+/// Installed development (-git) packages whose project has commits newer than the one they were built from. Their
+/// AUR version is only the maintainer's last snapshot, so it says nothing; and `paru --devel` only knows packages it
+/// installed itself. Asks each project with `git ls-remote`, which reads and changes nothing.
+pub fn devel_updates(sources: &dyn Sources) -> Vec<UpdateEntry> {
+    let foreign = sources.run("pacman", &["-Qm"]).stdout;
+    let packages: Vec<(&str, &str)> = foreign.lines().filter_map(|l| l.split_once(' ')).filter(|(name, _)| name.ends_with("-git")).collect();
+    // ponytail: one thread per package; a pool if someone has hundreds of -git packages
+    thread::scope(|scope| {
+        let checks: Vec<_> = packages.iter().map(|&(name, version)| scope.spawn(move || devel_update(sources, name, version))).collect();
+        checks.into_iter().filter_map(|c| c.join().ok().flatten()).collect()
+    })
+}
+
+fn devel_update(sources: &dyn Sources, name: &str, version: &str) -> Option<UpdateEntry> {
+    let built = vcs_commit(version)?;
+    let srcinfo = sources.get(&format!("https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={name}"), 0).ok()?;
+    let (url, reference) = srcinfo_git_source(&String::from_utf8_lossy(&srcinfo))?;
+    // No password prompt for a project that went private or moved: it just counts as unknown
+    let out = sources.run("env", &["GIT_TERMINAL_PROMPT=0", "git", "ls-remote", "--", &url, &reference]);
+    let newest = out.stdout.split_whitespace().next().filter(|_| out.ok())?;
+    (!newest.starts_with(built)).then(|| UpdateEntry {
+        id: name.into(),
+        name: name.into(),
+        from: version.into(),
+        to: format!("newer commit {}", &newest[..newest.len().min(8)]),
+        source: "AUR".into(),
+        ..Default::default()
+    })
 }
 
 /// Flatpak apps; Flatpak missing (-1) is skipped.
@@ -409,6 +438,20 @@ mod tests {
         let found = aur_updates(&fake, &arch());
         assert_eq!((found[0].id.as_str(), found[0].source.as_str()), ("yay", "AUR"));
         assert!(aur_updates(&fake, &howlstore_core::distro::detect("ID=fedora\n", true)).is_empty());
+    }
+
+    #[test]
+    fn development_packages_compare_commits() {
+        let mut fake = Fake::default();
+        fake.outputs.insert("pacman".into(), out(0, "wall-git r627.b016d7d1-1\nsame-git r1.a0ddce5-1\nyay 12-1\n", ""));
+        fake.outputs.insert("env".into(), out(0, "a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe\trefs/heads/main\n", ""));
+        for name in ["wall-git", "same-git"] {
+            let srcinfo = format!("\tsource = {name}::git+https://github.com/a/{name}.git#branch=main\n");
+            fake.pages.insert(format!("https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={name}"), srcinfo.into_bytes());
+        }
+        let found = devel_updates(&fake);
+        assert_eq!(found.len(), 1, "same-git is built from the newest commit");
+        assert_eq!((found[0].id.as_str(), found[0].from.as_str(), found[0].to.as_str()), ("wall-git", "r627.b016d7d1-1", "newer commit a0ddce58"));
     }
 
     fn arch() -> Distro {

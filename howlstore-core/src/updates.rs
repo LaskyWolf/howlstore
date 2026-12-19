@@ -197,6 +197,30 @@ pub fn parse_services_to_restart(log: &str) -> Vec<String> {
     services
 }
 
+/// The commit a development package was built from, from its version: "r627.b016d7d1-1" → "b016d7d1",
+/// "32.2.2.r59.g57bfcf1-1" → "57bfcf1". `None` when the version names no commit.
+pub fn vcs_commit(version: &str) -> Option<&str> {
+    let without_rel = version.rsplit_once('-').map_or(version, |(v, _)| v);
+    let last = without_rel.rsplit('.').next()?;
+    let hash = last.strip_prefix('g').filter(|h| h.len() >= 7 && h.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(last);
+    (hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+}
+
+/// The first git source of a .SRCINFO as (address, ref for `git ls-remote`): "refs/heads/<branch>" for `#branch=`,
+/// "HEAD" without a fragment. `None` for packages pinned to a commit or tag, or without a git source.
+pub fn srcinfo_git_source(srcinfo: &str) -> Option<(String, String)> {
+    let source = srcinfo.lines().filter_map(|l| l.trim().strip_prefix("source = ")).find(|s| s.contains("git+"))?;
+    let url = source.split_once("git+")?.1;
+    let (url, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let url = url.split_once('?').map_or(url, |(u, _)| u);
+    let reference = match fragment.split_once('=') {
+        None => "HEAD".to_string(),
+        Some(("branch", branch)) => format!("refs/heads/{branch}"),
+        Some(_) => return None,
+    };
+    Some((url.to_string(), reference))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +295,18 @@ mod tests {
         // Nothing needs firefox and it needs nothing new: alone
         assert_eq!(update_together("firefox", &pending, &required_by, transaction).unwrap(), ["firefox"]);
         assert!(update_together("krita", &pending, &required_by, |_| Err("target not found".into())).is_err());
+    }
+
+    #[test]
+    fn development_package_commits_and_sources() {
+        assert_eq!(vcs_commit("r627.b016d7d1-1"), Some("b016d7d1"));
+        assert_eq!(vcs_commit("32.2.2.r59.g57bfcf1-1"), Some("57bfcf1"));
+        assert_eq!(vcs_commit("1.4.2-1"), None);
+        assert_eq!(vcs_commit("r12.1234-1"), None);
+        let srcinfo = "pkgbase = x-git\n\tsource = x-git::git+https://github.com/a/x.git#branch=main\n\tsource = extra.patch\n";
+        assert_eq!(srcinfo_git_source(srcinfo), Some(("https://github.com/a/x.git".into(), "refs/heads/main".into())));
+        assert_eq!(srcinfo_git_source("\tsource = git+https://g.org/y.git?signed\n").unwrap().1, "HEAD");
+        assert_eq!(srcinfo_git_source("\tsource = git+https://g.org/y.git#tag=v1\n"), None);
+        assert_eq!(srcinfo_git_source("\tsource = https://g.org/y.tar.gz\n"), None);
     }
 }

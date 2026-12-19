@@ -19,6 +19,8 @@ pub mod qobject {
         #[qproperty(QString, problems)]
         /// The system's app catalogue is missing: repository apps have no icons or descriptions
         #[qproperty(bool, metadata_missing)]
+        /// Flatpak is installed but has no app source at all, so no Flatpak app can be found
+        #[qproperty(bool, flathub_missing)]
         /// The rankings come from the saved copy
         #[qproperty(bool, offline)]
         /// Why the last refresh did not bring everything up to date; empty when it did
@@ -96,6 +98,15 @@ pub mod qobject {
         #[qinvokable]
         fn launch(self: &Catalog, key: &QString) -> QString;
 
+        /// Asks before an install from the repositories that brings other packages along: the question's text, or ""
+        /// when there is nothing to ask. `label`: the source chooser's text, "" for the default source.
+        #[qinvokable]
+        fn install_question(self: &Catalog, key: &QString, label: &QString) -> QString;
+
+        /// The operation that adds Flathub for this user ({lane, spec} as JSON).
+        #[qinvokable]
+        fn add_flathub_job(self: &Catalog) -> QString;
+
         /// KDE's animation speed (kdeglobals [KDE] AnimationDurationFactor, 0 = no animations): page motions scale by it.
         #[qinvokable]
         fn animation_factor(self: &Catalog) -> f64;
@@ -108,12 +119,13 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use howlstore_core::catalog::{app_score, category_group, rank_search, read_aur_cache, CatalogApp, MetadataOrigin, Package, Rankings, Ratings, Source};
-use howlstore_core::install_specs::{choose_package, flatpak_permissions, install_job, package_label, readable_description, remove_job};
+use howlstore_core::install_specs::{add_flathub_job, choose_package, flatpak_permissions, install_job, package_label, readable_description, remove_job};
 use howlstore_core::jobs::JobSpec;
 use howlstore_core::leftovers::{delete_leftover, find_leftovers, flatpak_data, format_size};
 use howlstore_core::news::plain_description;
 use howlstore_system::appstream::{flatpak_lists_checked, Language};
 use howlstore_system::catalogue::{self, flatpak_remotes};
+use howlstore_system::preview;
 use howlstore_system::rankings::{load_rankings, ratings};
 use howlstore_system::update_check::{Sources, System};
 use howlstore_system::{http, installed, paths};
@@ -200,6 +212,7 @@ struct Loaded {
     /// The sources that could not be read
     failed: Vec<&'static str>,
     metadata_missing: bool,
+    flathub_missing: bool,
     problems: String,
     refresh_problem: &'static str,
 }
@@ -217,17 +230,19 @@ fn read_sources(download: bool) -> Loaded {
     }
     let (rankings, (found, problems), remotes) = std::thread::scope(|scope| {
         let rankings = scope.spawn(|| load_rankings(&System, &cache));
-        let remotes = scope.spawn(|| flatpak_remotes(&System).map(|(_, system)| system).unwrap_or_default());
+        let remotes = scope.spawn(|| flatpak_remotes(&System));
         let found = catalogue::load(&System, &cache, &Language::from_environment());
-        (rankings.join().unwrap_or_default(), found, remotes.join().unwrap_or_default())
+        (rankings.join().unwrap_or_default(), found, remotes.join().unwrap_or_else(|_| Err(String::new())))
     });
     // The AUR cache is written by the load above
     let zero_vote: HashMap<String, String> =
         read_aur_cache(&cache.join("aur.bin")).unwrap_or_default().into_iter().filter(|e| !e.detailed()).map(|e| (e.name, e.version)).collect();
     Loaded {
-        data: Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes), rankings),
+        data: Data::new(Arc::new(found.apps), Arc::new(zero_vote), Arc::new(remotes.clone().map(|(_, system)| system).unwrap_or_default()), rankings),
         failed: found.failed,
         metadata_missing: found.os_metadata_missing,
+        // An error means Flatpak itself is missing: adding Flathub would not help then
+        flathub_missing: remotes.as_ref().is_ok_and(|(user, system)| user.is_empty() && system.is_empty()),
         problems: problems.join("\n"),
         refresh_problem,
     }
@@ -238,6 +253,8 @@ fn read_sources(download: bool) -> Loaded {
 struct Installed {
     /// pacman -Qqn
     native: HashSet<String>,
+    /// pacman -Qqm: AUR and local packages, with or without a menu entry
+    foreign: HashSet<String>,
     /// (id, source, launcher) of the Installed page's rows
     rows: Vec<(String, String, String)>,
     /// The rows themselves, for the page of an app the catalogue does not list
@@ -253,6 +270,7 @@ impl Installed {
     fn has(&self, package: &Package) -> bool {
         match package.source {
             Source::Repo => self.native.contains(&package.name),
+            Source::Aur => self.foreign.contains(&package.name) || self.row(package).is_some(),
             _ => self.row(package).is_some(),
         }
     }
@@ -271,6 +289,7 @@ pub struct CatalogRust {
     ready: bool,
     problems: QString,
     metadata_missing: bool,
+    flathub_missing: bool,
     offline: bool,
     refresh_problem: QString,
     revision: i32,
@@ -540,6 +559,7 @@ impl qobject::Catalog {
             self.as_mut().rust_mut().now.data = Arc::new(loaded.data);
             self.as_mut().rust_mut().failed = loaded.failed;
             self.as_mut().set_metadata_missing(loaded.metadata_missing);
+            self.as_mut().set_flathub_missing(loaded.flathub_missing);
             self.as_mut().set_offline(offline);
             self.as_mut().set_ready(true);
             self.as_mut().bump();
@@ -563,10 +583,10 @@ impl qobject::Catalog {
         self.as_mut().rust_mut().installed_text = text;
         let thread = self.qt_thread();
         std::thread::spawn(move || {
-            let out = System.run("pacman", &["-Qqn"]);
-            let native = out.stdout.lines().map(str::to_string).collect();
+            let names = |flag| System.run("pacman", &[flag]).stdout.lines().map(str::to_string).collect();
+            let (native, foreign) = (names("-Qqn"), names("-Qqm"));
             let _ = thread.queue(move |mut catalog| {
-                catalog.as_mut().rust_mut().now.installed = Arc::new(Installed { native, rows, apps });
+                catalog.as_mut().rust_mut().now.installed = Arc::new(Installed { native, foreign, rows, apps });
                 catalog.bump();
             });
         });
@@ -781,7 +801,12 @@ impl qobject::Catalog {
                 })
             })
             .collect();
-        let option = if flatpak { "Also remove runtimes no other app uses" } else { "Also remove dependencies nothing else needs" };
+        let option = if flatpak {
+            "Also remove runtimes no other app uses".to_string()
+        } else {
+            let manager = howlstore_system::system::current().manager;
+            preview::unused_option(&System, &package.name, manager).unwrap_or_else(|| "Also remove dependencies nothing else needs".into())
+        };
         QString::from(&json!({ "name": app.name, "option": option, "leftovers": leftovers }).to_string())
     }
 
@@ -799,6 +824,22 @@ impl qobject::Catalog {
         }
         let home = paths::home();
         list.iter().filter(|path| delete_leftover(&home, path)).count() as i32
+    }
+
+    // ponytail: pacman -Sp runs on the window's thread (a few hundred ms); move it to a thread if it ever feels slow.
+    fn install_question(&self, key: &QString, label: &QString) -> QString {
+        let this = &self.rust().now;
+        let Some(app) = this.app(&key.to_string()) else { return QString::default() };
+        match choose_package(&app.packages, &label.to_string()) {
+            Some(package) if package.source == Source::Repo => {
+                QString::from(&preview::install_question(&System, &package.name, howlstore_system::system::current().manager))
+            }
+            _ => QString::default(),
+        }
+    }
+
+    fn add_flathub_job(&self) -> QString {
+        QString::from(&spec_json("flatpak", &add_flathub_job()).to_string())
     }
 
     fn launch(&self, key: &QString) -> QString {
@@ -913,6 +954,15 @@ mod tests {
             assert_eq!(installed_key(&apps, id, source).as_deref(), Some("org.kde.krita"), "{id} {source}");
         }
         assert_eq!(installed_key(&apps, "krita", "Flatpak"), None);
+    }
+
+    #[test]
+    fn aur_packages_without_a_launcher_count_as_installed() {
+        let installed = Installed { foreign: ["linux-wallpaperengine-git".to_string()].into(), ..Default::default() };
+        assert!(installed.has(&Package::new(Source::Aur, "linux-wallpaperengine-git", "aur", "1")));
+        assert!(!installed.has(&Package::new(Source::Aur, "paru", "aur", "1")));
+        // A repo package of the same name is a different package: pacman -Qqn decides that one
+        assert!(!installed.has(&Package::new(Source::Repo, "linux-wallpaperengine-git", "extra", "1")));
     }
 
     #[test]

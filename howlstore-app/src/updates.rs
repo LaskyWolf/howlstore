@@ -413,7 +413,11 @@ impl qobject::Updates {
     }
 
     fn removal_option(&self, app: &QString) -> QString {
-        QString::from(specs::removal_option(&installed_app(app)).unwrap_or(""))
+        let app = installed_app(app);
+        let Some(plain) = specs::removal_option(&app) else { return QString::default() };
+        let packaged = matches!(app.source.as_str(), "Arch" | "AUR / local");
+        let named = packaged.then(|| howlstore_system::preview::unused_option(&System, &app.id, howlstore_system::system::current().manager));
+        QString::from(&named.flatten().unwrap_or_else(|| plain.to_string()))
     }
 
     fn removal_job(&self, app: &QString, extra: bool) -> QString {
