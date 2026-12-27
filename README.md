@@ -23,6 +23,9 @@ Flathub, the system's repositories, AppImages and, on Arch, the AUR in one catal
 
 > **WoofStore is now HowlStore.** Existing WoofStore installs switch on their next update, with no extra step. Settings, imported AppImages and their launchers move over the first time HowlStore starts.
 
+> [!WARNING]
+> **Early stage.** HowlStore is a personal project, provided as is, without any warranty. Expect bugs and missing features.
+
 ## Highlights
 
 | | |
@@ -158,6 +161,21 @@ Checks without a person:
 - `HOWLSTORE_QUIT_AFTER_MS=3000 HOWLSTORE_SCREENSHOT=/tmp/shot.png` makes the window save a picture of itself and quit. `HOWLSTORE_PREVIEW` picks a page and its states, for example `installed,expanded` (see `howlstore-app/qml/Main.qml`). `password` also runs `pkexec /usr/bin/true` from the store, so its own password question shows; the check quits before anything runs.
 - `HOWLSTORE_SCRIPT=steps.txt` (with `HOWLSTORE_QUIT_AFTER_MS` as the start delay) plays input into the window, one step per line: `wait MS`, `move X Y`, `click X Y`, `wheel X Y NOTCHES`, `touchpad X Y DX DY` (a trackpad step in pixels; `touchpad X Y 0 0` lifts the fingers), `type TEXT`, `key Return|Escape|Down|Up|Tab|Backspace`, `shot PATH`, `eval JS` (prints the result).
 - Add `QT_FORCE_STDERR_LOGGING=1` to see QML warnings: without a terminal Qt writes them to the system journal. Keyboard steps need an active window; run the store inside `kwin_wayland --virtual --exit-with-session <script>` to get one.
+
+## My projects
+
+| Project | What it is |
+| --- | --- |
+| [WoofMusic](https://github.com/LaskyWolf/WoofMusic) | YouTube Music client for iPhone |
+| [WoofMusic Desktop](https://github.com/LaskyWolf/WoofMusicDesktop) | YouTube Music client for Linux and Windows, the companion of WoofMusic |
+| [WoofPlay](https://github.com/LaskyWolf/WoofPlay) | Video player for iPhone: YouTube, Twitch, your own files and torrents |
+| [WoofPhoto](https://github.com/LaskyWolf/WoofPhoto) | iPhone client for your Immich photo server |
+| [Flarestore](https://github.com/LaskyWolf/flarestore) | SideStore and AltStore source that installs and updates the Woof apps |
+| **HowlStore** (this one) | Software store and system updater for Arch Linux, CachyOS, Fedora and Debian |
+| [HowlPeek](https://github.com/LaskyWolf/howlpeek) | Quick file previews for KDE Plasma: select a file in Dolphin and press Space |
+| [Yiff 'Em All](https://github.com/LaskyWolf/yiff-em-all) | Finds the pictures you saved on Telegram, Twitter and Bluesky on e621 and favorites them |
+| [KDE Connect fork](https://github.com/LaskyWolf/kdeconnect-ios) | KDE Connect for iPhone, with media control, PC volume and screen lock |
+| [Swiftgram fork](https://github.com/LaskyWolf/Telegram-iOS) | Unofficial Telegram client for iPhone, without ads and without Swiftgram's own server |
 
 ## License
 
