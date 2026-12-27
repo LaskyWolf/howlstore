@@ -25,7 +25,7 @@ jobs:
       - name: Install git and the GitHub CLI
         run: pacman -Syu --noconfirm git github-cli
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           ref: ${{ env.TAG }}
 
@@ -79,7 +79,7 @@ jobs:
       - name: Install the build tools
         run: ${{ matrix.setup }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           ref: ${{ env.TAG }}
 
