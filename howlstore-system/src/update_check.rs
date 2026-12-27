@@ -100,12 +100,13 @@ pub fn check_all(sources: &dyn Sources, flatpak_versions: &HashMap<String, Strin
         let images = scope.spawn(|| check_app_images(sources, images));
         let mut found = Found::default();
         found.entries.extend(store.join().unwrap_or_default());
-        for result in [arch.join(), flatpak.join()] {
-            match result.unwrap_or_else(|_| Err("A check stopped unexpectedly".into())) {
-                Ok(entries) => found.entries.extend(entries),
-                Err(problem) => found.problems.push(problem),
-            }
+        match arch.join().unwrap_or_else(|_| Err("A check stopped unexpectedly".into())) {
+            Ok(entries) => found.entries.extend(entries),
+            Err(problem) => found.problems.push(problem),
         }
+        let (entries, problems) = flatpak.join().unwrap_or_else(|_| (Vec::new(), vec!["A check stopped unexpectedly".into()]));
+        found.entries.extend(entries);
+        found.problems.extend(problems);
         found.entries.extend(aur.join().unwrap_or_default());
         let images = images.join().unwrap_or_default();
         found.entries.extend(images.entries);
@@ -186,14 +187,48 @@ fn devel_update(sources: &dyn Sources, name: &str, version: &str) -> Option<Upda
     })
 }
 
-/// Flatpak apps; Flatpak missing (-1) is skipped.
-fn flatpak_updates(sources: &dyn Sources, flatpak_versions: &HashMap<String, String>) -> Result<Vec<UpdateEntry>, String> {
-    let out = sources.run("flatpak", &["remote-ls", "--updates", "--columns=application,name,version,branch"]);
+/// Flatpak apps, one source (remote) at a time: a source that cannot be reached is named in a problem and the others are
+/// still checked. Flatpak missing (-1) is skipped.
+fn flatpak_updates(sources: &dyn Sources, flatpak_versions: &HashMap<String, String>) -> (Vec<UpdateEntry>, Vec<String>) {
+    let out = sources.run("flatpak", &["remotes", "--columns=name,title,options"]);
     match out.code {
-        0 => Ok(parse_flatpak_updates(&out.stdout, flatpak_versions)),
-        -1 => Ok(Vec::new()),
-        _ => Err(format!("Flatpak: {}", out.stderr.trim())),
+        0 => {}
+        -1 => return (Vec::new(), Vec::new()),
+        _ => return (Vec::new(), vec![format!("Flatpak: {}", out.stderr.trim())]),
     }
+    let remotes: Vec<(&str, &str, &str)> = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            let options = *f.get(2)?;
+            let installation = if options.contains("user") { "--user" } else { "--system" };
+            (!options.contains("disabled")).then_some((f[0], f[1], installation))
+        })
+        .collect();
+    let answers: Vec<_> = thread::scope(|scope| {
+        let asks: Vec<_> = remotes
+            .iter()
+            .map(|&(name, _, installation)| {
+                scope.spawn(move || sources.run("flatpak", &["remote-ls", installation, "--updates", "--columns=application,name,version,branch", name]))
+            })
+            .collect();
+        asks.into_iter().map(|a| a.join().unwrap_or(Output { code: 1, stdout: String::new(), stderr: "stopped unexpectedly".into() })).collect()
+    });
+    let (mut entries, mut problems) = (Vec::new(), Vec::new());
+    for (&(name, title, _), answer) in remotes.iter().zip(answers) {
+        if answer.ok() {
+            entries.extend(parse_flatpak_updates(&answer.stdout, flatpak_versions));
+            continue;
+        }
+        let shown = if title.is_empty() || title == name { name.to_string() } else { format!("{title} ({name})") };
+        let why = answer.stderr.trim().trim_start_matches("error: ");
+        problems.push(format!("The Flatpak source {shown} cannot be reached, so its apps are not checked: {why}"));
+    }
+    // The same app from two sources or installations is one update
+    let mut seen = HashSet::new();
+    entries.retain(|e: &UpdateEntry| seen.insert(e.id.clone()));
+    (entries, problems)
 }
 
 /// Where the tray keeps its last check, so the store can show it without checking again. AppImages are not in it.
@@ -408,6 +443,38 @@ mod tests {
 
     fn out(code: i32, stdout: &str, stderr: &str) -> Output {
         Output { code, stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    /// Flathub answers; a source whose site moved does not
+    struct Remotes;
+    impl Sources for Remotes {
+        fn run(&self, _: &str, args: &[&str]) -> Output {
+            match args.last().copied() {
+                Some("--columns=name,title,options") => out(
+                    0,
+                    "flathub\tFlathub\tsystem\ndesktop-origin\tGoonCave\tsystem,no-enumerate\nold\tOld\tuser,disabled\nflathub\tFlathub\tuser\n",
+                    "",
+                ),
+                Some("flathub") if args.contains(&"--system") => out(0, "app.zen\tZen\t1.27\tstable\n", ""),
+                Some("flathub") => out(0, "app.zen\tZen\t1.27\tstable\norg.rust\t\t\t25.08\n", ""),
+                Some(other) => out(1, "", &format!("error: Unable to load summary from remote {other}\n")),
+                None => out(1, "", ""),
+            }
+        }
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>, String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn a_flatpak_source_that_moved_hides_only_its_own_apps() {
+        let (entries, problems) = flatpak_updates(&Remotes, &HashMap::new());
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["app.zen", "org.rust"], "both installations, one row per app, disabled sources skipped");
+        assert_eq!(
+            problems,
+            ["The Flatpak source GoonCave (desktop-origin) cannot be reached, so its apps are not checked: Unable to load summary from remote desktop-origin"]
+        );
     }
 
     #[test]
